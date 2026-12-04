@@ -24,6 +24,7 @@ use alloy_primitives::{Address, B256};
 
 use crate::client::ActionItem;
 use crate::config::FilterConfig;
+use crate::handle::DenyContext;
 use crate::rules::{RuleSet, TimeoutAction};
 
 /// In-memory audit state. `TimedOutAllow` and `Dropped` are **terminal
@@ -89,6 +90,11 @@ pub struct BufferEntry {
     pub status: BufferStatus,
     /// The exact `actions` payload submitted (snapshot), reused for the submit request.
     pub actions: BTreeMap<String, Vec<ActionItem>>,
+    /// Rules that caused the audit submission; reused if RCS later returns `denied`.
+    pub matched_rule_ids: Vec<String>,
+    pub rules_content_version: u64,
+    /// Present only when RCS query terminally denies this audit entry.
+    pub deny_context: Option<DenyContext>,
     /// The exact rule snapshot used to produce `actions`. Approved transactions are re-evaluated
     /// against this snapshot so a hot reload cannot change an in-flight decision.
     pub rule_snapshot: Arc<RuleSet>,
@@ -355,6 +361,18 @@ impl BufferPool {
         cfg: &FilterConfig,
         now: u64,
     ) -> Option<QueryResolution> {
+        self.apply_query_status_with_reason(tx_hash, expected_generation, status, None, cfg, now)
+    }
+
+    pub fn apply_query_status_with_reason(
+        &mut self,
+        tx_hash: &B256,
+        expected_generation: u64,
+        status: &str,
+        reason: Option<&str>,
+        cfg: &FilterConfig,
+        now: u64,
+    ) -> Option<QueryResolution> {
         let entry = self.entries.get_mut(tx_hash)?;
         if entry.generation != expected_generation || entry.status.is_terminal() {
             return None;
@@ -382,6 +400,16 @@ impl BufferPool {
             "denied" | "outdated" => {
                 entry.status = BufferStatus::Dropped;
                 entry.last_transition_at = now;
+                if status == "denied" {
+                    entry.deny_context = Some(DenyContext {
+                        tx_type: "normal".into(),
+                        deny_type: "deny_by_audit".into(),
+                        matched_rule_ids: entry.matched_rule_ids.clone(),
+                        rules_content_version: entry.rules_content_version,
+                        reason_code: "rcs_audit_denied".into(),
+                        reason: reason.unwrap_or("RCS query returned denied").to_owned(),
+                    });
+                }
                 Some(if status == "outdated" {
                     QueryResolution::Outdated
                 } else {
@@ -536,6 +564,9 @@ mod tests {
             block_height: 1_000_000,
             status: BufferStatus::NotSubmitted,
             actions: BTreeMap::new(),
+            matched_rule_ids: Vec::new(),
+            rules_content_version: 0,
+            deny_context: None,
             rule_snapshot: Arc::new(RuleSet::default()),
             quota_consistency_hash: B256::ZERO,
             timeout_action,

@@ -42,6 +42,22 @@ pub struct FilterConfig {
     pub retry_max_backoff: Duration,
     /// Batch-submit accumulation window (default 200ms).
     pub batch_window: Duration,
+    /// Independent switch for Deny / Force Tx interception audit reporting (default `true`).
+    /// Effective only while `enabled` is true. Only an explicit `false` turns reporting off; it
+    /// never changes a screening decision and is never flipped automatically at runtime.
+    pub deny_report_enabled: bool,
+    /// Unified deny report accumulation window (default 1s).
+    pub deny_report_window: Duration,
+    /// Maximum unified deny records per HTTP request.
+    pub deny_report_max_records: usize,
+    /// Maximum serialized unified deny records per HTTP request.
+    pub deny_report_max_bytes: usize,
+    /// Maximum unified deny records held in memory.
+    pub deny_buffer_max_records: usize,
+    /// Maximum serialized unified deny records held in memory.
+    pub deny_buffer_max_bytes: usize,
+    /// Raw transaction inclusion cap; larger transactions retain their exact byte size only.
+    pub deny_record_max_raw_tx_bytes: usize,
     /// Maximum number of independent block-height submit groups in flight at once.
     /// `1` preserves the legacy height-ordered serial behavior.
     pub submit_max_concurrency: usize,
@@ -83,6 +99,13 @@ impl Default for FilterConfig {
             retry_initial_backoff: Duration::from_millis(200),
             retry_max_backoff: Duration::from_secs(5),
             batch_window: Duration::from_millis(200),
+            deny_report_enabled: true,
+            deny_report_window: Duration::from_secs(1),
+            deny_report_max_records: 100,
+            deny_report_max_bytes: 4 * 1024 * 1024,
+            deny_buffer_max_records: 10_000,
+            deny_buffer_max_bytes: 64 * 1024 * 1024,
+            deny_record_max_raw_tx_bytes: 1024 * 1024,
             submit_max_concurrency: 1,
             submitted_confirmation_timeout: Duration::from_secs(8),
             risk_module_unresponsive_timeout: Duration::from_secs(20),
@@ -96,6 +119,12 @@ impl Default for FilterConfig {
 }
 
 impl FilterConfig {
+    /// Whether Deny / Force Tx interception reporting runs: the filter is enabled and the
+    /// independent switch is not explicitly off.
+    pub fn deny_reporting_active(&self) -> bool {
+        self.enabled && self.deny_report_enabled
+    }
+
     /// Validates the configuration. Enabling the filter without an `rcs_base_url` is a startup
     /// error.
     pub fn validate(&self) -> crate::Result<()> {
@@ -124,6 +153,9 @@ impl FilterConfig {
             return Err(crate::FilterError::Config(
                 "rcs-filter durations must be non-zero".to_string(),
             ));
+        }
+        if self.deny_reporting_active() {
+            self.validate_deny_report()?;
         }
         if self.enabled && self.connect_timeout > self.request_timeout {
             return Err(crate::FilterError::Config(
@@ -158,6 +190,33 @@ impl FilterConfig {
         if self.max_event_bindings_per_tx == 0 {
             return Err(crate::FilterError::Config(
                 "rcs-filter max_event_bindings_per_tx must be >= 1".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Deny report parameters; checked only when [`Self::deny_reporting_active`].
+    fn validate_deny_report(&self) -> crate::Result<()> {
+        if self.deny_report_window.is_zero() {
+            return Err(crate::FilterError::Config(
+                "rcs-filter deny_report_window must be non-zero".to_string(),
+            ));
+        }
+        if self.deny_report_max_records == 0
+            || self.deny_report_max_bytes == 0
+            || self.deny_buffer_max_records == 0
+            || self.deny_buffer_max_bytes == 0
+            || self.deny_record_max_raw_tx_bytes == 0
+        {
+            return Err(crate::FilterError::Config(
+                "rcs-filter deny record and byte limits must be non-zero".to_string(),
+            ));
+        }
+        if self.deny_report_max_records > self.deny_buffer_max_records
+            || self.deny_report_max_bytes > self.deny_buffer_max_bytes
+        {
+            return Err(crate::FilterError::Config(
+                "rcs-filter deny report limits must not exceed buffer limits".to_string(),
             ));
         }
         Ok(())
@@ -287,6 +346,47 @@ mod tests {
     fn disabled_filter_skips_submit_concurrency_validation() {
         let config = FilterConfig { submit_max_concurrency: 0, ..Default::default() };
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn deny_report_switch_defaults_on_and_only_applies_with_the_filter_enabled() {
+        assert!(FilterConfig::default().deny_report_enabled, "upgrades keep reporting by default");
+        let enabled =
+            FilterConfig { enabled: true, rcs_base_url: "http://rcs".into(), ..Default::default() };
+        // (enabled, deny_report_enabled) → reporter active.
+        for (filter, switch, active) in
+            [(false, false, false), (false, true, false), (true, false, false), (true, true, true)]
+        {
+            let config =
+                FilterConfig { enabled: filter, deny_report_enabled: switch, ..enabled.clone() };
+            assert_eq!(config.deny_reporting_active(), active, "enabled={filter} switch={switch}");
+        }
+    }
+
+    #[test]
+    fn deny_report_limits_are_validated_only_while_the_reporter_is_active() {
+        let base =
+            FilterConfig { enabled: true, rcs_base_url: "http://rcs".into(), ..Default::default() };
+        let invalid_limits = [
+            FilterConfig { deny_report_max_records: 0, ..base.clone() },
+            FilterConfig { deny_report_max_bytes: 0, ..base.clone() },
+            FilterConfig { deny_buffer_max_records: 0, ..base.clone() },
+            FilterConfig { deny_buffer_max_bytes: 0, ..base.clone() },
+            FilterConfig { deny_record_max_raw_tx_bytes: 0, ..base.clone() },
+            FilterConfig { deny_report_window: Duration::ZERO, ..base.clone() },
+            FilterConfig {
+                deny_report_max_records: 101,
+                deny_buffer_max_records: 100,
+                ..base.clone()
+            },
+        ];
+        for invalid in invalid_limits {
+            assert!(invalid.validate().is_err(), "active reporter rejects {invalid:?}");
+            let switched_off = FilterConfig { deny_report_enabled: false, ..invalid.clone() };
+            assert!(switched_off.validate().is_ok(), "switch=false skips deny report limits");
+            let filter_off = FilterConfig { enabled: false, ..invalid };
+            assert!(filter_off.validate().is_ok(), "a disabled filter skips deny report limits");
+        }
     }
 
     #[test]

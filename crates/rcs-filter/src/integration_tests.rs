@@ -27,7 +27,8 @@ use crate::client::{
 };
 use crate::config::FilterConfig;
 use crate::handle::{
-    FilterHandle, PreScreen, Screen, ScreenInput, Shared, TerminalEvent, TerminalReason,
+    DenyContext, DenyTransaction, FilterHandle, PreScreen, Screen, ScreenInput, Shared,
+    TerminalEvent, TerminalReason,
 };
 use crate::matching::{self, MatchOutcome};
 use crate::pool::{BufferEntry, BufferPool, BufferStatus};
@@ -99,15 +100,502 @@ fn scenario_a_input(tx_hash: B256, logs: &[Log]) -> ScreenInput<'_> {
 
 fn shared_with(clock: Arc<TestClock>, rules: RuleSet, ready: bool) -> Shared {
     let (terminal_events, _) = tokio::sync::broadcast::channel(1024);
+    let config = enabled_config();
+    let deny_buffer = Arc::new(Mutex::new(crate::deny::DenyBuffer::new(
+        config.deny_buffer_max_records,
+        config.deny_buffer_max_bytes,
+    )));
     Shared {
-        config: enabled_config(),
+        config,
         rules: Arc::new(RwLock::new(Arc::new(rules))),
         pool: Arc::new(Mutex::new(BufferPool::default())),
         clock,
         ready: Arc::new(AtomicBool::new(ready)),
         terminal_events,
         metrics: crate::metrics::RcsFilterMetrics::default(),
+        deny_buffer,
+        deny_notify: Arc::new(tokio::sync::Notify::new()),
     }
+}
+
+fn deny_report_config() -> FilterConfig {
+    FilterConfig {
+        enabled: true,
+        rcs_base_url: "http://mock.invalid".into(),
+        deny_report_max_records: 3,
+        deny_report_max_bytes: 1024 * 1024,
+        deny_buffer_max_records: 8,
+        deny_buffer_max_bytes: 1024 * 1024,
+        deny_report_window: Duration::from_millis(40),
+        retry_initial_backoff: Duration::from_millis(10),
+        retry_max_backoff: Duration::from_millis(40),
+        ..FilterConfig::default()
+    }
+}
+
+fn direct_deny_context() -> DenyContext {
+    DenyContext {
+        tx_type: "normal".into(),
+        deny_type: "deny_by_rule".into(),
+        matched_rule_ids: vec!["rule-a".into()],
+        rules_content_version: 17,
+        reason_code: "filter_rule_matched".into(),
+        reason: "matched rule rule-a".into(),
+    }
+}
+
+fn deny_transaction(byte: u8) -> DenyTransaction {
+    DenyTransaction {
+        chain_id: 196,
+        block_height: 99,
+        tx_hash: B256::with_last_byte(byte),
+        from: Address::with_last_byte(1),
+        to: Some(Address::with_last_byte(2)),
+        nonce: u64::from(byte),
+        value: U256::from(byte),
+    }
+}
+
+#[tokio::test]
+async fn unified_reporter_batches_mixed_records_and_retries_without_blocking_hot_path() {
+    let mock = Arc::new(MockRcsClient::new());
+    mock.fail_next_deny_submits(1);
+    let filter =
+        FilterHandle::spawn(deny_report_config(), mock.clone(), Arc::new(crate::SystemClock));
+    let started = std::time::Instant::now();
+    filter.record_deny(deny_transaction(1), direct_deny_context(), &[0x02, 0xaa]);
+    filter.record_force_tx_interception(
+        196,
+        100,
+        B256::with_last_byte(8),
+        B256::with_last_byte(2),
+        B256::with_last_byte(9),
+    );
+    assert!(started.elapsed() < Duration::from_millis(25), "enqueue must not wait on network IO");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while mock.call_count("submit_denies") < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("failed report should be retried");
+    let attempts = mock.deny_batch_attempts();
+    let requests = mock.submitted_deny_batches();
+    assert_eq!(requests.len(), 1, "the failed first request is not an accepted request");
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].batch_id, attempts[1].batch_id);
+    assert_eq!(requests[0].records.len(), 2);
+    assert_eq!(requests[0].records[0].record_type, "filter_deny");
+    assert_eq!(requests[0].records[1].record_type, "force_tx_interception");
+    assert_eq!(requests[0].records[0].rules_content_version, Some(17));
+    assert_eq!(
+        requests[0].records[0].matched_rule_ids.as_deref(),
+        Some(&["rule-a".to_owned()][..])
+    );
+    assert_eq!(filter.deny_report_buffered_len(), 0);
+}
+
+#[tokio::test]
+async fn unified_reporter_acknowledges_accepted_duplicate_and_malformed_then_retries_missing() {
+    let mock = Arc::new(MockRcsClient::new());
+    mock.set_deny_response(
+        &["filter:196:0x0000000000000000000000000000000000000000000000000000000000000001"],
+        &["force-tx-interception:196:0x0000000000000000000000000000000000000000000000000000000000000009"],
+        &[("filter:196:0x0000000000000000000000000000000000000000000000000000000000000003", "bad record")],
+    );
+    let filter = FilterHandle::spawn(
+        FilterConfig { deny_report_max_records: 4, ..deny_report_config() },
+        mock.clone(),
+        Arc::new(crate::SystemClock),
+    );
+    filter.record_deny(deny_transaction(1), direct_deny_context(), &[1]);
+    filter.record_force_tx_interception(196, 100, B256::ZERO, B256::ZERO, B256::with_last_byte(9));
+    filter.record_deny(deny_transaction(3), direct_deny_context(), &[3]);
+    filter.record_deny(deny_transaction(4), direct_deny_context(), &[4]);
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while mock.submitted_deny_batches().is_empty() || filter.deny_report_buffered_len() != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("ACK processing must retire accepted, duplicate and malformed IDs");
+    mock.set_deny_response(
+        &["filter:196:0x0000000000000000000000000000000000000000000000000000000000000004"],
+        &[],
+        &[],
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while filter.deny_report_buffered_len() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("unmentioned record must remain queued and retry");
+    let requests = mock.submitted_deny_batches();
+    assert!(requests.len() >= 2);
+    assert_eq!(requests[0].records.len(), 4);
+    assert_eq!(requests[1].records.len(), 1);
+}
+
+#[tokio::test]
+async fn disabled_rcs_filter_does_not_start_or_queue_reports() {
+    let mock = Arc::new(MockRcsClient::new());
+    let filter =
+        FilterHandle::spawn(FilterConfig::default(), mock.clone(), Arc::new(crate::SystemClock));
+    filter.record_deny(deny_transaction(1), direct_deny_context(), &[1]);
+    filter.record_force_tx_interception(196, 1, B256::ZERO, B256::ZERO, B256::ZERO);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(filter.deny_report_buffered_len(), 0);
+    assert_eq!(mock.call_count("submit_denies"), 0);
+}
+
+// ---- Deny reporter: error classification and partial-ACK backoff (owner spec §4.2/§4.3) ----
+
+/// A worker-level `Shared` with reporting on and `count` queued records, of which the first
+/// `in_flight` form the pending request held by the returned state.
+fn reporter_with_pending(
+    count: u8,
+    in_flight: usize,
+) -> (Shared, worker::DenyReportState, Vec<String>) {
+    let mut shared = shared_with(Arc::new(TestClock::new(START)), RuleSet::default(), true);
+    shared.config = deny_report_config();
+    for byte in 1..=count {
+        let record = crate::client::DenyRecord {
+            record_id: format!("filter:196:{byte}"),
+            ..sample_deny_record()
+        };
+        shared.deny_buffer.lock().unwrap().enqueue(record).unwrap();
+    }
+    let records = shared.deny_buffer.lock().unwrap().next_batch(in_flight, usize::MAX).unwrap();
+    let ids = records.iter().map(|record| record.record_id.clone()).collect();
+    let mut state = worker::DenyReportState::new(&shared.config);
+    state.pending = Some(crate::client::DenyBatchRequest {
+        protocol_version: 1,
+        producer_id: "xlayer-reth".into(),
+        batch_id: "deny-test-1".into(),
+        produced_at: "2026-01-01T00:00:00Z".into(),
+        records,
+    });
+    (shared, state, ids)
+}
+
+fn sample_deny_record() -> crate::client::DenyRecord {
+    crate::client::DenyRecord {
+        record_id: String::new(),
+        record_type: "filter_deny".into(),
+        tx_type: Some("normal".into()),
+        deny_type: Some("deny_by_rule".into()),
+        chain_id: 196,
+        block_height: Some(1),
+        tx_hash: Some("0x01".into()),
+        source_hash: None,
+        from: Some("0x02".into()),
+        to: None,
+        nonce: Some("0".into()),
+        value: Some("0".into()),
+        raw_tx: None,
+        raw_tx_size: Some(1),
+        rules_content_version: Some(1),
+        matched_rule_ids: Some(vec!["rule".into()]),
+        filter_version: None,
+        filter_instance_id: None,
+        reason_code: Some("filter_rule_matched".into()),
+        reason: Some("matched rule rule".into()),
+        detected_at: "2026-01-01T00:00:00Z".into(),
+        attributes: serde_json::Value::Object(Default::default()),
+    }
+}
+
+fn buffered_ids(shared: &Shared) -> Vec<String> {
+    shared.deny_buffer.lock().unwrap().records().into_iter().map(|r| r.record_id).collect()
+}
+
+fn ack(accepted: &[&str], duplicates: &[&str]) -> crate::client::DenyBatchResponse {
+    crate::client::DenyBatchResponse {
+        accepted: accepted.iter().map(|id| (*id).to_owned()).collect(),
+        duplicates: duplicates.iter().map(|id| (*id).to_owned()).collect(),
+        rejected_malformed: Vec::new(),
+    }
+}
+
+#[test]
+fn deny_report_retryable_failures_keep_the_batch_and_back_off() {
+    use crate::FilterError::*;
+    for error in [
+        Transport("refused".into()),
+        Timeout("deadline".into()),
+        UnexpectedStatus(408),
+        UnexpectedStatus(425),
+        UnexpectedStatus(429),
+        UnexpectedStatus(500),
+        UnexpectedStatus(503),
+    ] {
+        let name = error.to_string();
+        let (shared, mut state, ids) = reporter_with_pending(3, 2);
+        let delay = worker::apply_deny_report_result(&shared, &mut state, Err(error));
+        assert!(delay.is_some_and(|d| !d.is_zero()), "{name}: retry waits a backoff");
+        let pending = state.pending.as_ref().expect("the batch is retained for retry");
+        assert_eq!(pending.batch_id, "deny-test-1", "{name}");
+        assert!(shared.deny_buffer.lock().unwrap().has_in_flight(), "{name}: still in flight");
+        assert_eq!(buffered_ids(&shared).len(), 3, "{name}: nothing is dropped");
+        assert_eq!(ids.len(), 2);
+    }
+}
+
+#[test]
+fn deny_report_poison_statuses_discard_only_the_in_flight_batch() {
+    for status in [400u16, 409, 422, 410] {
+        let (shared, mut state, _) = reporter_with_pending(3, 2);
+        let delay = worker::apply_deny_report_result(
+            &shared,
+            &mut state,
+            Err(crate::FilterError::UnexpectedStatus(status)),
+        );
+        assert!(delay.is_some(), "HTTP {status}: the next request still backs off");
+        assert!(state.pending.is_none(), "HTTP {status}: a poison batch is never resent");
+        assert!(
+            !shared.deny_buffer.lock().unwrap().has_in_flight(),
+            "HTTP {status}: in-flight cleared"
+        );
+        assert_eq!(
+            buffered_ids(&shared),
+            vec!["filter:196:3"],
+            "HTTP {status}: later records stay"
+        );
+    }
+}
+
+#[test]
+fn deny_report_auth_and_endpoint_errors_keep_the_batch_at_the_capped_backoff() {
+    for status in [401u16, 403, 404, 405] {
+        let (shared, mut state, _) = reporter_with_pending(2, 2);
+        let max = shared.config.retry_max_backoff;
+        for attempt in 1..=3 {
+            let delay = worker::apply_deny_report_result(
+                &shared,
+                &mut state,
+                Err(crate::FilterError::UnexpectedStatus(status)),
+            )
+            .expect("always backs off");
+            assert!(delay >= max / 2 && delay <= max, "HTTP {status} attempt {attempt}: {delay:?}");
+            assert!(state.pending.is_some(), "HTTP {status}: records are kept, not dropped");
+        }
+        assert_eq!(
+            buffered_ids(&shared).len(),
+            2,
+            "HTTP {status}: the reporter is not switched off"
+        );
+    }
+}
+
+#[test]
+fn deny_report_413_splits_the_batch_and_discards_only_a_single_oversized_record() {
+    let (shared, mut state, _) = reporter_with_pending(4, 4);
+    let too_large = || Err(crate::FilterError::UnexpectedStatus(413));
+    assert!(worker::apply_deny_report_result(&shared, &mut state, too_large()).is_some());
+    assert!(state.pending.is_none());
+    assert_eq!(state.batch_limit, 2, "the next batch is half the size");
+    assert_eq!(buffered_ids(&shared).len(), 4, "splitting keeps every record");
+    assert!(!shared.deny_buffer.lock().unwrap().has_in_flight());
+
+    // A single record that is still too large is the only one dropped.
+    let single = shared.deny_buffer.lock().unwrap().next_batch(1, usize::MAX).unwrap();
+    state.pending = Some(crate::client::DenyBatchRequest {
+        protocol_version: 1,
+        producer_id: "xlayer-reth".into(),
+        batch_id: "deny-test-2".into(),
+        produced_at: "2026-01-01T00:00:00Z".into(),
+        records: single,
+    });
+    assert!(worker::apply_deny_report_result(&shared, &mut state, too_large()).is_some());
+    assert_eq!(buffered_ids(&shared), vec!["filter:196:2", "filter:196:3", "filter:196:4"]);
+}
+
+#[test]
+fn deny_report_protocol_mismatch_is_retried_a_bounded_number_of_times_then_discarded() {
+    let (shared, mut state, _) = reporter_with_pending(2, 1);
+    for attempt in 1..worker::DENY_REPORT_PROTOCOL_RETRY_LIMIT {
+        let error = crate::FilterError::Decode("202 body is not a deny ACK".into());
+        assert!(worker::apply_deny_report_result(&shared, &mut state, Err(error)).is_some());
+        assert!(state.pending.is_some(), "attempt {attempt}: still retried");
+    }
+    let error = crate::FilterError::Decode("202 body is not a deny ACK".into());
+    assert!(worker::apply_deny_report_result(&shared, &mut state, Err(error)).is_some());
+    assert!(state.pending.is_none(), "the limit isolates the batch");
+    assert!(!shared.deny_buffer.lock().unwrap().has_in_flight());
+    assert_eq!(buffered_ids(&shared), vec!["filter:196:2"]);
+}
+
+/// (case, accepted, duplicates, expect backoff, expected remaining queue).
+type PartialAckCase =
+    (&'static str, &'static [&'static str], &'static [&'static str], bool, &'static [&'static str]);
+
+#[test]
+fn deny_report_partial_acks_back_off_and_keep_unconfirmed_records() {
+    let cases: [PartialAckCase; 5] = [
+        ("empty ACK", &[], &[], true, &["filter:196:1", "filter:196:2", "filter:196:3"]),
+        ("partial ACK", &["filter:196:1"], &[], true, &["filter:196:2", "filter:196:3"]),
+        (
+            "unknown ACK id",
+            &["filter:196:1", "filter:196:3"],
+            &["filter:196:2"],
+            true,
+            &["filter:196:1", "filter:196:2", "filter:196:3"],
+        ),
+        ("all duplicates", &[], &["filter:196:1", "filter:196:2"], false, &["filter:196:3"]),
+        ("full ACK", &["filter:196:1", "filter:196:2"], &[], false, &["filter:196:3"]),
+    ];
+    for (name, accepted, duplicates, backs_off, remaining) in cases {
+        let (shared, mut state, _) = reporter_with_pending(3, 2);
+        let delay =
+            worker::apply_deny_report_result(&shared, &mut state, Ok(ack(accepted, duplicates)));
+        assert_eq!(delay.is_some(), backs_off, "{name}");
+        assert!(state.pending.is_none(), "{name}: the pending view is dropped");
+        assert_eq!(state.failures, u64::from(backs_off), "{name}: failure count");
+        assert!(!shared.deny_buffer.lock().unwrap().has_in_flight(), "{name}: in-flight cleared");
+        assert_eq!(buffered_ids(&shared), remaining, "{name}");
+    }
+}
+
+#[test]
+fn deny_report_discards_are_counted_by_reason() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+        let (shared, mut state, _) = reporter_with_pending(3, 2);
+        worker::apply_deny_report_result(
+            &shared,
+            &mut state,
+            Err(crate::FilterError::UnexpectedStatus(422)),
+        );
+    });
+    let discarded = snapshotter.snapshot().into_vec().into_iter().find_map(|(key, _, _, value)| {
+        let key = key.key();
+        let reason = key.labels().find(|label| label.key() == "reason")?;
+        (key.name() == crate::metrics::DENY_REPORT_DISCARDED_TOTAL
+            && reason.value() == "non_retryable_status")
+            .then_some(value)
+    });
+    assert!(matches!(discarded, Some(DebugValue::Counter(2))), "{discarded:?}");
+}
+
+/// §4.2 orchestration: a poison (HTTP 400) batch is isolated instead of retried forever, so a
+/// later denial is still delivered by the same reporter.
+#[tokio::test(start_paused = true)]
+async fn poison_deny_batch_is_discarded_and_later_records_are_delivered() {
+    let mock = Arc::new(MockRcsClient::new());
+    mock.script_deny_failures([crate::FilterError::UnexpectedStatus(400)]);
+    let filter =
+        FilterHandle::spawn(deny_report_config(), mock.clone(), Arc::new(crate::SystemClock));
+    filter.record_deny(deny_transaction(1), direct_deny_context(), &[1]);
+    spin(500).await;
+    assert_eq!(mock.call_count("submit_denies"), 1, "the poison batch is sent once");
+    assert_eq!(filter.deny_report_buffered_len(), 0, "the poison record is isolated");
+
+    filter.record_deny(deny_transaction(2), direct_deny_context(), &[2]);
+    spin(500).await;
+    let delivered = mock.submitted_deny_batches();
+    assert_eq!(delivered.len(), 1, "the later record is delivered, the poison one never resent");
+    assert_eq!(delivered[0].records.len(), 1);
+    assert_eq!(delivered[0].records[0].tx_hash, Some(format!("{:#x}", B256::with_last_byte(2))));
+    assert_eq!(filter.deny_report_buffered_len(), 0);
+}
+
+/// §4.3 orchestration: at the batch threshold, an empty ACK must not turn into back-to-back
+/// requests; unconfirmed records are retried only after the backoff and then retired.
+#[tokio::test(start_paused = true)]
+async fn partial_ack_at_the_batch_threshold_backs_off_instead_of_hot_looping() {
+    let mock = Arc::new(MockRcsClient::new());
+    mock.set_deny_response(&[], &[], &[]);
+    let config = FilterConfig {
+        deny_report_max_records: 2,
+        deny_report_window: Duration::from_secs(30),
+        retry_initial_backoff: Duration::from_millis(200),
+        retry_max_backoff: Duration::from_secs(2),
+        ..deny_report_config()
+    };
+    let filter = FilterHandle::spawn(config, mock.clone(), Arc::new(crate::SystemClock));
+    filter.record_deny(deny_transaction(1), direct_deny_context(), &[1]);
+    filter.record_deny(deny_transaction(2), direct_deny_context(), &[2]);
+    spin(1_000).await;
+
+    let instants = mock.deny_attempt_instants();
+    assert!(
+        (2..=4).contains(&instants.len()),
+        "a threshold batch with empty ACKs is retried with backoff, got {} requests in 1s",
+        instants.len()
+    );
+    for pair in instants.windows(2) {
+        assert!(pair[1] - pair[0] >= Duration::from_millis(100), "requests too close: {pair:?}");
+    }
+    let batches = mock.deny_batch_attempts();
+    assert_ne!(batches[0].batch_id, batches[1].batch_id, "a retry may use a new batch_id");
+    assert_eq!(batches[1].records.len(), 2, "unconfirmed records are retried");
+    assert_eq!(filter.deny_report_buffered_len(), 2, "nothing was retired by the empty ACK");
+
+    mock.set_deny_response(
+        &[
+            "filter:196:0x0000000000000000000000000000000000000000000000000000000000000001",
+            "filter:196:0x0000000000000000000000000000000000000000000000000000000000000002",
+        ],
+        &[],
+        &[],
+    );
+    spin(3_000).await;
+    assert_eq!(filter.deny_report_buffered_len(), 0, "a later full ACK retires the records");
+}
+
+/// §4.6: `deny_report_enabled=false` keeps screening, submit and query working while the
+/// reporter never starts, nothing is queued and the deny endpoint sees zero calls.
+#[tokio::test(start_paused = true)]
+async fn deny_report_switch_off_keeps_submit_and_query_and_never_calls_the_deny_endpoint() {
+    let mock = Arc::new(MockRcsClient::new());
+    mock.set_rules_fixture(&[golden::RULE_SCENARIO_A]);
+    let config = FilterConfig { deny_report_enabled: false, ..enabled_config() };
+    let workers = worker::spawn(
+        Shared {
+            config: config.clone(),
+            ..shared_with(Arc::new(TestClock::new(START)), RuleSet::default(), false)
+        },
+        mock.clone(),
+    );
+    assert_eq!(workers.len(), 4, "rules/submit/query/timeout only: no deny_report worker");
+    workers.iter().for_each(|worker| worker.abort());
+
+    let h = FilterHandle::spawn(config, mock.clone(), Arc::new(TestClock::new(START)));
+    wait_ready(&h).await;
+    let logs = vec![transfer_log(golden::ONE_TOKEN)];
+    assert_eq!(h.screen_tx(&scenario_a_input(golden::tx_a(), &logs)), Screen::AuditPending);
+    h.record_deny(deny_transaction(1), direct_deny_context(), &[1]);
+    h.record_force_tx_interception(196, 1, B256::ZERO, B256::ZERO, B256::with_last_byte(9));
+    mock.register_query_state(golden::TX_A, "approved", Some(START as i64 + 1));
+    spin(3_000).await;
+
+    assert!(mock.call_count("submit") >= 1, "audit submit still runs");
+    assert!(mock.call_count("query") >= 1, "adjudication query still runs");
+    assert_eq!(h.buffer_status(&golden::tx_a()), Some(BufferStatus::Approved));
+    assert_eq!(h.deny_report_buffered_len(), 0, "nothing is queued");
+    assert_eq!(mock.call_count("submit_denies"), 0, "the deny endpoint is never called");
+}
+
+#[test]
+fn fail_closed_budget_denial_is_reported_as_an_ordinary_filter_deny() {
+    let filter =
+        FilterHandle::for_test(enabled_config(), scenario_a_rules(), Arc::new(crate::SystemClock));
+    let context = DenyContext {
+        tx_type: "normal".into(),
+        deny_type: "other".into(),
+        matched_rule_ids: vec!["matching-budget".into()],
+        rules_content_version: 1,
+        reason_code: "matching_budget_exceeded".into(),
+        reason: "matching budget exceeded".into(),
+    };
+
+    filter.record_deny(deny_transaction(7), context, &[1, 2, 3]);
+
+    assert_eq!(filter.deny_report_buffered_len(), 1);
 }
 
 /// Builds a `NotSubmitted` buffer entry from a real scenario-a match so the submitted
@@ -116,8 +604,10 @@ fn scenario_a_entry(tx_hash: B256, block_height: u64, now: u64) -> BufferEntry {
     let rules = Arc::new(scenario_a_rules());
     let logs = vec![transfer_log(golden::ONE_TOKEN)];
     let input = ScreenInput { block_height, ..scenario_a_input(tx_hash, &logs) };
-    let (actions, timeout_action) = match matching::evaluate(&rules, &input) {
-        MatchOutcome::Audit { actions, timeout_action } => (actions, timeout_action),
+    let (actions, matched_rule_ids, timeout_action) = match matching::evaluate(&rules, &input) {
+        MatchOutcome::Audit { actions, matched_rule_ids, timeout_action } => {
+            (actions, matched_rule_ids, timeout_action)
+        }
         other => panic!("expected Audit, got {other:?}"),
     };
     BufferEntry {
@@ -129,6 +619,9 @@ fn scenario_a_entry(tx_hash: B256, block_height: u64, now: u64) -> BufferEntry {
         block_height,
         status: BufferStatus::NotSubmitted,
         actions,
+        matched_rule_ids,
+        rules_content_version: rules.content_version,
+        deny_context: None,
         rule_snapshot: rules,
         quota_consistency_hash: B256::ZERO,
         timeout_action,

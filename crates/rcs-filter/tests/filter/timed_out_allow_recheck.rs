@@ -15,7 +15,7 @@ use alloy_primitives::{Address, Log, B256, U256};
 
 use rcs_filter::callstack::{CallObservation, Observations, SnapshotStamp};
 use rcs_filter::config::{FilterConfig, MIN_PROTOCOL_VERSION};
-use rcs_filter::handle::{FilterHandle, PreScreen, Screen, ScreenInput};
+use rcs_filter::handle::{DenyTransaction, FilterHandle, PreScreen, Screen, ScreenInput};
 use rcs_filter::pool::{BufferEntry, BufferPool, BufferStatus};
 use rcs_filter::rules::{load_rules, RawRule, RuleSet, TimeoutAction};
 use rcs_filter::test_support::{golden, log_builder, MockRcsClient, TestClock};
@@ -152,9 +152,74 @@ async fn timed_out_allow_deny_recheck_drops_after_the_real_timeout_entry() {
     // The upgrade executed before packaging: the implementation is not on the whitelist.
     let rogue = direct_delegatecall(H_ROGUE);
     let revisit = screen_input(&logs, Observations::available(stamp, &rogue));
-    assert_eq!(handle.screen_tx(&revisit), Screen::Drop);
+    let decision = handle.screen_tx(&revisit);
+    assert_eq!(decision, Screen::Drop);
+    // §4.4: a confirmed local deny-rule hit carries its audit evidence to the builder's Drop.
+    let Screen::DropWithContext(Some(context)) = decision else {
+        panic!("a local deny on the re-check must carry its DenyContext, got {decision:?}")
+    };
+    assert_eq!(context.deny_type, "deny_by_rule");
+    assert_eq!(context.matched_rule_ids, vec!["impl-allowlist"]);
+    assert_eq!(context.rules_content_version, stamp.content_version);
     assert_eq!(handle.buffer_status(&golden::tx_a()), Some(BufferStatus::Dropped));
     assert_eq!(handle.pre_screen(&golden::tx_a()), PreScreen::Drop);
+}
+
+/// F14 — §4.4 audit evidence: the re-check deny context uses the lifecycle's SAVED snapshot
+/// version (not a newer live one), and the builder's terminal Drop buffers exactly one
+/// `filter_deny` record identifying the original transaction. Later re-screens add nothing.
+#[test]
+fn timed_out_allow_local_deny_reports_one_record_with_saved_rule_evidence() {
+    let handle = handle_at_timed_out_allow(enabled_config());
+    let saved = handle.rule_snapshot().stamp();
+    // A newer live snapshot must not leak into the evidence of the buffered lifecycle.
+    handle.install_rules(load_rules(MIN_PROTOCOL_VERSION, 9, vec![scenario_a_raw(), deny_raw()]));
+
+    let logs = vec![transfer_log(golden::ONE_TOKEN)];
+    let rogue = direct_delegatecall(H_ROGUE);
+    let revisit = screen_input(&logs, Observations::available(saved, &rogue));
+    let Screen::DropWithContext(Some(context)) = handle.screen_tx(&revisit) else {
+        panic!("the local deny must return DropWithContext(Some(_))")
+    };
+    assert_eq!(context.tx_type, "normal");
+    assert_eq!(context.deny_type, "deny_by_rule");
+    assert_eq!(context.matched_rule_ids, vec!["impl-allowlist"]);
+    assert_eq!(context.rules_content_version, 1, "the saved snapshot version is reported");
+    assert_eq!(context.reason_code, "filter_rule_matched");
+    assert_eq!(context.reason, "matched rule impl-allowlist");
+
+    // The builder's drop_terminal records the context with the original transaction's fields.
+    let raw = [0x02, 0xf8, 0x01];
+    handle.record_deny(
+        DenyTransaction {
+            chain_id: 196,
+            block_height: revisit.block_height,
+            tx_hash: revisit.tx_hash,
+            from: revisit.origin,
+            to: revisit.tx_to,
+            nonce: revisit.nonce,
+            value: revisit.value,
+        },
+        context,
+        &raw,
+    );
+    let records = handle.deny_report_buffered_records();
+    assert_eq!(records.len(), 1, "exactly one filter_deny record");
+    let record = &records[0];
+    assert_eq!(record.record_type, "filter_deny");
+    assert_eq!(record.record_id, format!("filter:196:{:#x}", golden::tx_a()));
+    assert_eq!(record.tx_hash, Some(format!("{:#x}", golden::tx_a())));
+    assert_eq!(record.from, Some(format!("{:#x}", golden::origin()).to_ascii_lowercase()));
+    assert_eq!(record.to, Some(format!("{:#x}", golden::claim_contract()).to_ascii_lowercase()));
+    assert_eq!(record.nonce.as_deref(), Some("1"));
+    assert_eq!(record.raw_tx.as_deref(), Some("0x02f801"));
+    assert_eq!(record.matched_rule_ids, Some(vec!["impl-allowlist".to_owned()]));
+    assert_eq!(record.rules_content_version, Some(1));
+    assert_eq!(record.reason.as_deref(), Some("matched rule impl-allowlist"));
+
+    // The tombstone carries no context, so a later re-screen or PreScreen cannot re-report it.
+    assert!(matches!(handle.screen_tx(&revisit), Screen::DropWithContext(None)));
+    assert!(matches!(handle.pre_screen(&golden::tx_a()), PreScreen::DropWithContext(None)));
 }
 
 /// F2 — a legitimate whitelist entry stays released and remains releasable on every re-screen.
@@ -210,7 +275,8 @@ fn timed_out_allow_drops_when_observations_are_unavailable() {
     let handle = handle_at_timed_out_allow(enabled_config());
     let logs = vec![transfer_log(golden::ONE_TOKEN)];
     let input = screen_input(&logs, Observations::NOT_CAPTURED);
-    assert_eq!(handle.screen_tx(&input), Screen::Drop);
+    // Fail-closed, but a matcher error cannot prove a deny rule matched: no audit context.
+    assert!(matches!(handle.screen_tx(&input), Screen::DropWithContext(None)));
     assert_eq!(handle.buffer_status(&golden::tx_a()), Some(BufferStatus::Dropped));
 }
 
@@ -223,7 +289,7 @@ fn timed_out_allow_drops_on_a_foreign_snapshot_stamp() {
     let logs = vec![transfer_log(golden::ONE_TOKEN)];
     let ok = direct_delegatecall(H_OK);
     let input = screen_input(&logs, Observations::available(foreign, &ok));
-    assert_eq!(handle.screen_tx(&input), Screen::Drop);
+    assert!(matches!(handle.screen_tx(&input), Screen::DropWithContext(None)));
     assert_eq!(handle.buffer_status(&golden::tx_a()), Some(BufferStatus::Dropped));
 }
 
@@ -238,7 +304,7 @@ fn timed_out_allow_drops_on_a_recheck_binding_budget_overflow() {
     let logs = vec![transfer_log(golden::ONE_TOKEN), transfer_log(golden::TWO_TOKENS)];
     let rogue = direct_delegatecall(H_ROGUE);
     let input = screen_input(&logs, Observations::available(stamp, &rogue));
-    assert_eq!(handle.screen_tx(&input), Screen::Drop);
+    assert!(matches!(handle.screen_tx(&input), Screen::DropWithContext(None)));
     assert_eq!(handle.buffer_status(&golden::tx_a()), Some(BufferStatus::Dropped));
 }
 
@@ -269,7 +335,7 @@ async fn timed_out_allow_recheck_preserves_the_clock_and_never_resubmits() {
     let revisit = screen_input(&logs, Observations::available(stamp, &rogue));
     let decision = handle.screen_tx(&revisit);
     assert!(
-        matches!(decision, Screen::Drop | Screen::AuditApproved),
+        matches!(decision, Screen::Drop | Screen::DropWithContext(_) | Screen::AuditApproved),
         "the re-check must reach a terminal decision, got {decision:?}"
     );
 
@@ -300,6 +366,9 @@ fn pool_entry(status: BufferStatus, now: u64) -> BufferEntry {
         block_height: 1_000_000,
         status,
         actions: Default::default(),
+        matched_rule_ids: Vec::new(),
+        rules_content_version: 0,
+        deny_context: None,
         rule_snapshot: Arc::new(RuleSet::default()),
         quota_consistency_hash: B256::ZERO,
         timeout_action: TimeoutAction::Allow,

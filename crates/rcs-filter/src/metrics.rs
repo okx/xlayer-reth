@@ -81,6 +81,30 @@ pub(crate) struct RcsFilterMetrics {
     pub txpool_discard_already_absent_total: Counter,
     /// Non-terminal lifecycle entries removed after their transaction left txpool.
     pub txpool_absent_cleanup_total: Counter,
+    /// Deny records dropped because the bounded report buffer was full or a record exceeded the request cap.
+    pub deny_buffer_dropped_total: Counter,
+    /// Deny records accepted into the in-memory report buffer.
+    pub deny_buffer_enqueued_total: Counter,
+    /// Current records retained by the bounded deny report queue.
+    pub deny_buffer_records: Gauge,
+    /// Serialized bytes retained by the bounded deny report queue.
+    pub deny_buffer_bytes: Gauge,
+    /// Deny report batch requests.
+    pub deny_report_requests_total: Counter,
+    /// Deny report records retired as malformed by the server.
+    pub deny_report_malformed_total: Counter,
+    /// Current deny reporter retry delay.
+    pub deny_report_retry_delay_seconds: Gauge,
+    /// Whether the Deny / Force Tx interception reporter runs (1) or is switched off (0).
+    pub deny_report_enabled: Gauge,
+    /// Deny report batches whose 202 ACK left at least one in-flight record unconfirmed.
+    pub deny_report_partial_ack_total: Counter,
+    /// In-flight deny records left unconfirmed by a 202 ACK (kept queued for retry).
+    pub deny_report_unacked_records_total: Counter,
+    /// Deny report ACKs naming a record ID outside the in-flight batch (protocol anomaly).
+    pub deny_report_ack_protocol_anomaly_total: Counter,
+    /// Failed deny report requests (any non-ACK outcome).
+    pub deny_report_failures_total: Counter,
 
     /// Whether the first supported rule snapshot has been installed (0 or 1).
     pub rules_ready: Gauge,
@@ -150,7 +174,16 @@ pub(crate) struct RcsFilterMetrics {
     pub query_retry_delay_seconds: Gauge,
 }
 
+/// Name of the labelled counter for deny records the reporter discarded without delivery.
+pub(crate) const DENY_REPORT_DISCARDED_TOTAL: &str = "rcs_filter.deny_report_discarded_total";
+
 impl RcsFilterMetrics {
+    /// Counts deny records discarded without delivery, labelled by a fixed, low-cardinality reason.
+    pub(crate) fn record_deny_report_discard(&self, reason: &'static str, records: u64) {
+        reth_metrics::metrics::counter!(DENY_REPORT_DISCARDED_TOTAL, "reason" => reason)
+            .increment(records);
+    }
+
     pub(crate) fn record_request<T>(
         &self,
         endpoint: RequestEndpoint,

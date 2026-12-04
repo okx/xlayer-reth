@@ -243,6 +243,44 @@ pub struct RcsFilterArgs {
     #[arg(long = "rcs-filter.batch-window-ms", default_value = "200")]
     pub batch_window_ms: u64,
 
+    /// Independent Deny / Force Tx interception report switch, effective only with
+    /// `--rcs-filter.enabled`. Defaults to `true`; only an explicit `false` stops reporting
+    /// (screening, submit, query and settlement are unaffected). A bare flag means `true`.
+    #[arg(
+        id = "rcs-filter.deny-report-enabled",
+        long = "rcs-filter.deny-report-enabled",
+        env = "RCS_DENY_REPORT_ENABLED",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub deny_report_enabled: bool,
+
+    /// Ordinary Deny report accumulation window in milliseconds.
+    #[arg(long = "rcs-filter.deny-report-window-ms", default_value = "1000")]
+    pub deny_report_window_ms: u64,
+
+    /// Maximum Deny records sent in one batch.
+    #[arg(long = "rcs-filter.deny-report-max-records", default_value = "100")]
+    pub deny_report_max_records: usize,
+
+    /// Maximum serialized Deny batch size in bytes.
+    #[arg(long = "rcs-filter.deny-report-max-bytes", default_value = "4194304")]
+    pub deny_report_max_bytes: usize,
+
+    /// Maximum Deny records retained in memory.
+    #[arg(long = "rcs-filter.deny-buffer-max-records", default_value = "10000")]
+    pub deny_buffer_max_records: usize,
+
+    /// Maximum serialized Deny records retained in memory, in bytes.
+    #[arg(long = "rcs-filter.deny-buffer-max-bytes", default_value = "67108864")]
+    pub deny_buffer_max_bytes: usize,
+
+    /// Raw transaction byte cap; larger records retain size without raw transaction contents.
+    #[arg(long = "rcs-filter.deny-record-max-raw-tx-bytes", default_value = "1048576")]
+    pub deny_record_max_raw_tx_bytes: usize,
+
     /// Maximum number of independent block-height submit groups in flight at once.
     #[arg(
         long = "rcs-filter.submit-max-concurrency",
@@ -368,5 +406,31 @@ mod tests {
         ]);
         let Commands::Node(node) = args.command else { unreachable!() };
         assert_eq!(node.ext.rcs_filter.submit_max_concurrency, 4);
+    }
+
+    #[test]
+    fn rcs_deny_report_switch_cli_metadata_defaults_on_with_env() {
+        let command = crate::args::Cli::command();
+        let node = command.find_subcommand("node").unwrap();
+        let argument = node
+            .get_arguments()
+            .find(|argument| argument.get_long() == Some("rcs-filter.deny-report-enabled"))
+            .unwrap();
+        assert_eq!(argument.get_default_values(), [OsStr::new("true")]);
+        assert_eq!(argument.get_env(), Some(OsStr::new("RCS_DENY_REPORT_ENABLED")));
+    }
+
+    #[test]
+    fn rcs_deny_report_switch_is_on_unless_explicitly_false() {
+        let parse = |extra: &[&str]| {
+            let args = crate::args::Cli::parse_from(["dummy", "node"].iter().chain(extra));
+            let Commands::Node(node) = args.command else { unreachable!() };
+            node.ext.rcs_filter.deny_report_enabled
+        };
+        assert!(parse(&[]), "absent flag keeps reporting on");
+        assert!(parse(&["--rcs-filter.deny-report-enabled"]), "bare flag means true");
+        assert!(parse(&["--rcs-filter.deny-report-enabled=true"]));
+        assert!(!parse(&["--rcs-filter.deny-report-enabled=false"]));
+        assert!(!parse(&["--rcs-filter.deny-report-enabled", "false"]));
     }
 }

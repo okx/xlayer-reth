@@ -95,6 +95,7 @@ fn main() {
             let op_node = OpNode::new(args.rollup_args.clone());
 
             let genesis_block = builder.config().chain.genesis().number.unwrap_or_default();
+            let chain_id = builder.config().chain.chain().id();
             info!("X Layer genesis block = {}", genesis_block);
 
             // Clone xlayer_args early to avoid partial move issues
@@ -136,9 +137,13 @@ fn main() {
 
             // Create the X Layer payload service builder
             // It handles both flashblocks and default modes internally
-            let payload_builder = XLayerPayloadServiceBuilder::new(
+            let rcs_filter_handle = xlayer_builder::flashblocks::build_rcs_filter_handle(
+                &args.xlayer_args.builder.rcs_filter,
+            )?;
+            let payload_builder = XLayerPayloadServiceBuilder::new_with_rcs_filter(
                 args.xlayer_args.builder.clone(),
                 args.rollup_args.compute_pending_block,
+                rcs_filter_handle.clone(),
             )?
             .with_bridge_config(bridge_config);
 
@@ -237,6 +242,19 @@ fn main() {
                     }
                 })
                 .await?;
+
+            // Observe real canonical execution results independently of the full-link monitor.
+            // This listener is registered only when the RCS filter is configured; the factory
+            // lets the observer re-subscribe if its event stream ends.
+            if let Some(filter) = rcs_filter_handle {
+                let engine_events = node.add_ons_handle.engine_events.clone();
+                rcs_filter::force_tx_observer::start_force_tx_interception_handle(
+                    node.tasks(),
+                    chain_id,
+                    filter,
+                    move || engine_events.new_listener(),
+                );
+            }
 
             // Start X Layer full link monitor handle
             start_monitor_handle(

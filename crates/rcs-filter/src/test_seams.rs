@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use crate::client::RcsClient;
 use crate::clock::Clock;
 use crate::config::FilterConfig;
+use crate::deny::DenyBuffer;
 use crate::handle::Shared;
 use crate::pool::BufferPool;
 use crate::rules::RuleSet;
@@ -27,6 +28,10 @@ pub fn worker_shared(
     terminal_capacity: usize,
 ) -> WorkerShared {
     let (terminal_events, _) = tokio::sync::broadcast::channel(terminal_capacity);
+    let deny_buffer = Arc::new(Mutex::new(DenyBuffer::new(
+        config.deny_buffer_max_records,
+        config.deny_buffer_max_bytes,
+    )));
     WorkerShared(Shared {
         config,
         rules: Arc::new(RwLock::new(Arc::new(rules))),
@@ -35,6 +40,8 @@ pub fn worker_shared(
         ready: Arc::new(AtomicBool::new(ready)),
         terminal_events,
         metrics: crate::metrics::RcsFilterMetrics::default(),
+        deny_buffer,
+        deny_notify: Arc::new(tokio::sync::Notify::new()),
     })
 }
 

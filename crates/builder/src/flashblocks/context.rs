@@ -15,16 +15,14 @@ use alloy_eips::eip2718::WithEncoded;
 use alloy_eips::{Encodable2718, Typed2718};
 use alloy_evm::Database;
 use alloy_op_evm::{block::receipt_builder::OpReceiptBuilder, block::OpTxEnv, OpEvm, OpEvmContext};
-use alloy_primitives::{BlockHash, Bytes, Log, B256, U256};
+use alloy_primitives::{BlockHash, Bytes, U256};
 use alloy_rpc_types_eth::Withdrawals;
 use core::fmt::Debug;
 use op_alloy_consensus::{OpDepositReceipt, OpTxType};
 use op_revm::{L1BlockInfo, OpSpecId};
 
-#[cfg(any(test, feature = "test-utils"))]
-use rcs_filter::callstack::CallObservation;
 use rcs_filter::rules::RuleSet;
-use rcs_filter::{FilterHandle, PreScreen, Screen, ScreenTx};
+use rcs_filter::FilterHandle;
 use reth_basic_payload_builder::PayloadConfig;
 use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_evm::{
@@ -54,8 +52,8 @@ use revm::{
     context::result::ResultAndState, interpreter::as_u64_saturated, DatabaseCommit, Inspector,
 };
 
-use super::rcs_capture::{
-    CaptureGuard, CaptureOutcome, RcsCaptureControl, RcsCaptureScope, RcsInspector,
+use super::rcs::{
+    self, BuilderCaptureScope, CandidateAction, CaptureGuard, CaptureOutcome, RcsCaptureControl,
 };
 
 /// Container type that holds all necessities to build a new payload.
@@ -114,78 +112,6 @@ pub struct TransactionLimits {
     pub block_gas: u64,
     pub block_da: Option<u64>,
     pub block_da_footprint: Option<u64>,
-}
-
-// Test-only record of the call-frame observation set each capturing path produced for the LAST
-// transaction it screened. A test comparing two paths needs the observed frames themselves: two
-// verdicts can agree while resting on different observations, so verdict equality alone would not
-// establish equal identification. Kept as `//` (not `///`) because `thread_local!` is a macro
-// invocation and carries no documentation; the test/`test-utils` gate compiles both out of production builds.
-#[cfg(any(test, feature = "test-utils"))]
-thread_local! {
-    pub(crate) static LAST_CANDIDATE_OBSERVATIONS: std::cell::RefCell<Option<Vec<CallObservation>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Records the observations of a completed capture for the last screened candidate, so a test can
-/// compare what two paths actually observed rather than only their verdicts. Test-only; it never
-/// influences the decision.
-#[cfg(any(test, feature = "test-utils"))]
-fn record_candidate_observations(outcome: &CaptureOutcome) {
-    if let CaptureOutcome::Complete { observations, .. } = outcome {
-        LAST_CANDIDATE_OBSERVATIONS.with(|o| *o.borrow_mut() = Some(observations.items.clone()));
-    }
-}
-
-// Test-only capture of the ACTUAL screen decision the candidate loop took (spec §5.10.3 P1.2). It
-// lets a loop-level test assert `Screen::Deny` DIRECTLY — a Deny-only signal that distinguishes the
-// fail-closed path from `Screen::Drop`, which shares the `mark_invalid`/txpool-removal side effects.
-// Kept as `//` (not `///`) so no doc comment is orphaned onto the `thread_local!` macro;
-// the test/`test-utils` gate compiles it out of production builds entirely.
-#[cfg(any(test, feature = "test-utils"))]
-thread_local! {
-    pub(crate) static LAST_SCREEN_DECISION: std::cell::Cell<Option<Screen>> =
-        const { std::cell::Cell::new(None) };
-}
-
-/// The builder's EVM adapter for the shared [`RcsCaptureScope`].
-///
-/// [`RcsCaptureScope`] is owned by `rcs-filter` and `OpEvm` by `alloy-op-evm`, so
-/// `impl RcsCaptureScope for OpEvm<..>` cannot be written in either of those crates nor here —
-/// that is an orphan-rule violation. `impl ForeignTrait for LocalType` is permitted, so this
-/// crate wraps the EVM in a type it owns. The borrow goes through the adapter, which keeps the
-/// EVM usable while the guard is armed.
-///
-/// The delegation target is the genuine accessor the capture path has always used,
-/// `components_mut().1` — the composite wrapper's inner inspector. Only the receiver changed
-/// (`self` → `self.0`); no new EVM API is required.
-pub(super) struct BuilderCaptureScope<'e, DB: Database, I>(
-    pub(super) &'e mut OpEvm<DB, I, PrecompilesMap>,
-);
-
-impl<DB: Database, I> BuilderCaptureScope<'_, DB, I> {
-    /// The wrapped EVM, for driving the real `transact` inside the capture window.
-    pub(super) fn evm_mut(&mut self) -> &mut OpEvm<DB, I, PrecompilesMap> {
-        self.0
-    }
-}
-
-impl<DB, I> RcsCaptureScope for BuilderCaptureScope<'_, DB, I>
-where
-    DB: Database,
-    I: Inspector<OpEvmContext<DB>> + RcsCaptureControl,
-{
-    fn scope_start_capture(&mut self) {
-        self.0.components_mut().1.start_capture();
-    }
-
-    fn scope_finish_capture(&mut self, result_logs: &[Log]) -> CaptureOutcome {
-        self.0.components_mut().1.finish_capture(result_logs)
-    }
-
-    fn scope_abort_capture(&mut self) {
-        self.0.components_mut().1.abort_capture();
-    }
 }
 
 impl FlashblocksBuilderCtx {
@@ -652,30 +578,6 @@ impl FlashblocksBuilderCtx {
         Ok(())
     }
 
-    /// The rule snapshot one specific candidate is both captured and screened under.
-    ///
-    /// Design §6.5.1 gives two different sources, and which one applies is a property of the
-    /// candidate, not of the block:
-    /// - rule 2 — a fresh candidate uses the snapshot pinned once for this L2 block, which every
-    ///   flashblock of the block shares;
-    /// - rule 3 — a buffered candidate (`Approved` in particular) keeps the snapshot saved on its
-    ///   pool entry, because `screen_tx_with_snapshot` re-evaluates it against exactly that
-    ///   snapshot. Capturing under the block-pinned one instead would stamp the observations with
-    ///   a different rule identity, and a reload that changed nothing but `content_version` would
-    ///   then fail the stamp check and drop a legitimately approved transaction.
-    ///
-    /// The lookup happens immediately before the candidate is simulated, so the window in which an
-    /// entry could appear afterwards is the narrow one where another payload job of a different
-    /// block buffers the same hash concurrently. That case still fails closed on the stamp check,
-    /// per rule 4 — it is never resolved by relaxing the comparison or by reusing observations.
-    fn candidate_rule_snapshot(
-        &self,
-        filter: &FilterHandle,
-        tx_hash: &B256,
-    ) -> Option<Arc<RuleSet>> {
-        filter.saved_rule_snapshot(tx_hash).or_else(|| self.rcs_rule_snapshot.clone())
-    }
-
     /// Executes the given best transactions and updates the execution info.
     ///
     /// Returns `Ok(Some(())` if the job was cancelled.
@@ -692,9 +594,7 @@ impl FlashblocksBuilderCtx {
         // transfers can be observed during the real-user candidate simulation; when it is disabled
         // the zero-overhead no-op inspector is kept and behavior is unchanged.
         if let Some(filter) = self.filter.clone() {
-            let inspector = RcsInspector::new(
-                filter.candidate_inspector_config(self.rcs_rule_snapshot.as_deref()),
-            );
+            let inspector = rcs::candidate_inspector(&filter, self.rcs_rule_snapshot.as_deref());
             let mut evm = self.evm_config.evm_with_env_and_inspector(
                 &mut *db,
                 self.evm_env.clone(),
@@ -751,7 +651,9 @@ impl FlashblocksBuilderCtx {
             let conditional = tx.conditional().cloned();
 
             let tx_da_size = tx.estimated_da_size();
-            let tx = tx.into_consensus();
+            // Preserve the txpool's cached EIP-2718 bytes through every terminal branch. In
+            // particular, Deny reporting consumes this byte slice without re-encoding the tx.
+            let (raw_tx, tx) = tx.into_consensus_with2718().split();
             let tx_hash = tx.tx_hash();
             let log_txn = |result: TxnExecutionResult| {
                 debug!(
@@ -817,22 +719,19 @@ impl FlashblocksBuilderCtx {
                 return Ok(Some(()));
             }
 
-            // Reuse in-flight RCS state before repeating EVM execution. Deferring a transaction
-            // only removes it and its nonce descendants from this iterator, not from txpool.
-            if let Some(filter) = self.filter.as_ref() {
-                match filter.pre_screen(&tx_hash) {
-                    PreScreen::Execute => {}
-                    PreScreen::Defer => {
-                        best_txs.mark_invalid(tx.signer(), tx.nonce());
-                        continue;
-                    }
-                    PreScreen::Drop => {
-                        best_txs.mark_invalid(tx.signer(), tx.nonce());
-                        let removed = tx_pool.remove_transaction(tx_hash).is_some();
-                        filter.record_txpool_discard(removed);
-                        continue;
-                    }
-                }
+            if let Some(filter) = self.filter.as_ref()
+                && rcs::pre_screen_candidate(
+                    filter,
+                    &tx,
+                    tx_hash,
+                    raw_tx.as_ref(),
+                    self.chain_id(),
+                    self.block_number(),
+                    best_txs,
+                    tx_pool,
+                ) == CandidateAction::Skip
+            {
+                continue;
             }
 
             // Once the per-block gasless budget is spent, skip further gasless candidates without
@@ -847,18 +746,11 @@ impl FlashblocksBuilderCtx {
                 continue;
             }
 
-            // Choose the rule snapshot THIS candidate is captured and screened under, and install
-            // the matching capture configuration before the window opens. Doing it per candidate
-            // is what keeps a fresh candidate and an `Approved` re-simulation in the same round
-            // from sharing one configuration, which is the only way capture and screening can be
-            // guaranteed to agree without relaxing the stamp check (design §6.5.1 rules 2–4).
-            let mut candidate_snapshot: Option<Arc<RuleSet>> = None;
-            if let Some(filter) = self.filter.as_ref() {
-                candidate_snapshot = self.candidate_rule_snapshot(filter, &tx_hash);
-                let config =
-                    filter.candidate_callstack_capture_config(candidate_snapshot.as_deref());
-                evm.components_mut().1.configure_callstack_capture(config);
-            }
+            let candidate_snapshot = self.filter.as_ref().and_then(|filter| {
+                let snapshot = rcs::candidate_rule_snapshot(self, filter, &tx_hash);
+                rcs::configure_candidate_capture(evm, filter, snapshot.as_deref());
+                snapshot
+            });
 
             let tx_simulation_start_time = Instant::now();
             // Gasless: zero-priced, whitelisted txs are executed with a transaction-scoped base-fee
@@ -969,65 +861,21 @@ impl FlashblocksBuilderCtx {
                 continue;
             }
 
-            // Run rule-driven RCS screening after simulation and before committing any state. The
-            // observation stream (real logs interleaved with virtual native `Transfer`s) replaces
-            // the raw logs; a budget overflow or observation-invariant failure fails closed to
-            // `Screen::Deny` via the same downstream handling, never entering the pending buffer.
-            if let Some(filter) = self.filter.as_ref() {
-                #[cfg(any(test, feature = "test-utils"))]
-                record_candidate_observations(&capture_outcome);
-                let decision = match candidate_snapshot.as_ref() {
-                    // Screen against the very snapshot that configured this candidate's capture —
-                    // the saved one for a buffered candidate, the block-pinned one for a fresh
-                    // candidate.
-                    Some(snapshot) => filter.screen_captured(
-                        snapshot,
-                        ScreenTx {
-                            tx_hash,
-                            origin: tx.signer(),
-                            tx_to: tx.to(),
-                            nonce: tx.nonce(),
-                            value: tx.value(),
-                            block_height: self.block_number(),
-                        },
-                        &capture_outcome,
-                    ),
-                    // No snapshot could be selected for this candidate although screening is
-                    // enabled: the two could not be proven to agree, so fail closed rather than
-                    // evaluate against a possibly newer rule set.
-                    None => filter.screen_captured_without_snapshot(tx_hash, &capture_outcome),
-                };
-                // Test-only decision seam (spec §5.10.3 P1.2): record the ACTUAL screen decision so a
-                // loop-level test asserts `Screen::Deny` DIRECTLY — a Deny-only signal, never inferred
-                // from `mark_invalid`/txpool removal that `Screen::Drop` shares. No effect in production.
-                #[cfg(any(test, feature = "test-utils"))]
-                LAST_SCREEN_DECISION.with(|d| d.set(Some(decision)));
-                match decision {
-                    Screen::Allow | Screen::AuditApproved => {}
-                    Screen::Deny => {
-                        best_txs.mark_invalid(tx.signer(), tx.nonce());
-                        let removed = tx_pool.remove_transaction(tx_hash).is_some();
-                        filter.record_txpool_discard(removed);
-                        continue;
-                    }
-                    Screen::Drop => {
-                        best_txs.mark_invalid(tx.signer(), tx.nonce());
-                        let removed = tx_pool.remove_transaction(tx_hash).is_some();
-                        filter.record_txpool_discard(removed);
-                        if !removed {
-                            debug!(
-                                target: "rcs_filter",
-                                %tx_hash,
-                                "terminally rejected transaction was already absent from txpool"
-                            );
-                        }
-                        continue;
-                    }
-                    Screen::AuditPending => {
-                        best_txs.mark_invalid(tx.signer(), tx.nonce());
-                        continue;
-                    }
-                }
+            if let Some(filter) = self.filter.as_ref()
+                && rcs::screen_and_handle(
+                    filter,
+                    candidate_snapshot.as_ref(),
+                    &tx,
+                    tx_hash,
+                    raw_tx.as_ref(),
+                    self.chain_id(),
+                    self.block_number(),
+                    &capture_outcome,
+                    best_txs,
+                    tx_pool,
+                ) == CandidateAction::Skip
+            {
+                continue;
             }
 
             info.cumulative_gas_used += gas_used;
@@ -1105,16 +953,18 @@ impl FlashblocksBuilderCtx {
 /// RAII guard), never a hand-built `CaptureOutcome`.
 #[cfg(test)]
 mod loop_level_fail_closed_tests {
+    use super::rcs::LAST_SCREEN_DECISION;
     use super::*;
-    use crate::flashblocks::rcs_capture::{FORCE_CREATE_ADDRESS_MISMATCH, FORCE_REALLOG_MISMATCH};
+    use crate::flashblocks::rcs::{FORCE_CREATE_ADDRESS_MISMATCH, FORCE_REALLOG_MISMATCH};
     use alloy_consensus::TxEip1559;
     use alloy_genesis::Genesis;
-    use alloy_primitives::{keccak256, Address, TxKind};
+    use alloy_primitives::{keccak256, Address, TxKind, B256};
     use alloy_rpc_types_engine::PayloadAttributes;
     use op_alloy_consensus::OpTypedTransaction;
     use op_alloy_rpc_types_engine::OpPayloadAttributes;
     use rcs_filter::rules::load_rules;
     use rcs_filter::test_support::golden;
+    use rcs_filter::Screen;
     use rcs_filter::{BufferStatus, FilterConfig, SystemClock};
     use reth_optimism_txpool::OpPooledTransaction;
     use reth_payload_util::PayloadTransactions;
@@ -1167,9 +1017,14 @@ mod loop_level_fail_closed_tests {
     /// (`transfer.address == TOKEN_X && transfer.from == BRIDGE_ERC20`). `LOG3` pops
     /// `offset, size, topic0, topic1, topic2` (offset on top), so the topics are pushed in reverse.
     fn erc20_transfer_emitter_code() -> Vec<u8> {
+        erc20_transfer_emitter_code_to(golden::recipient())
+    }
+
+    /// [`erc20_transfer_emitter_code`] with an explicit Transfer `to` (topic2).
+    fn erc20_transfer_emitter_code_to(to: Address) -> Vec<u8> {
         let transfer_sig = keccak256("Transfer(address,address,uint256)"); // topic0
         let from_word = golden::bridge_erc20().into_word(); // topic1 (from)
-        let to_word = golden::recipient().into_word(); // topic2 (to)
+        let to_word = to.into_word(); // topic2 (to)
         let value_bytes = golden::one_token().to_be_bytes::<32>();
         let mut code = Vec::new();
         code.push(0x7f); // PUSH32 value
@@ -1313,7 +1168,7 @@ mod loop_level_fail_closed_tests {
         // ===== FAIL-CLOSED RUN =====
         // (P2) arm the seam through a panic-safe RAII guard so a panic mid-run cannot leak the flag
         // into another test on this thread; the guard's `Drop` resets it at end of scope.
-        LAST_SCREEN_DECISION.with(|d| d.set(None));
+        LAST_SCREEN_DECISION.with(|d| *d.borrow_mut() = None);
         let mut best_txs = RecordingTxs { tx: Some(pooled.clone()), marked: Vec::new() };
         let mut info = ExecutionInfo::with_capacity(1);
         let result = {
@@ -1341,7 +1196,7 @@ mod loop_level_fail_closed_tests {
         // under M2: a loop returning Screen::Drop would be captured here as Drop. Deny is NEVER
         // inferred from mark_invalid/txpool removal, which Screen::Drop shares.
         assert_eq!(
-            LAST_SCREEN_DECISION.with(|d| d.get()),
+            LAST_SCREEN_DECISION.with(|d| d.borrow().clone()),
             Some(Screen::Deny),
             "the real RealLogMismatch must fail closed to Screen::Deny (not Drop) on the candidate loop"
         );
@@ -1394,7 +1249,7 @@ mod loop_level_fail_closed_tests {
         // (P1.1 / M1). With no guard, the loop's finish_capture returns Complete([Transfer]) and
         // screen_tx matches RULE_SCENARIO_A → AuditPending → a BufferEntry appears. If the fail-closed
         // path had wrongly reached screen_tx (M1), the buffer-absence assertion above would have failed.
-        LAST_SCREEN_DECISION.with(|d| d.set(None));
+        LAST_SCREEN_DECISION.with(|d| *d.borrow_mut() = None);
         let mut best_txs_ctrl = RecordingTxs { tx: Some(pooled), marked: Vec::new() };
         let mut info_ctrl = ExecutionInfo::with_capacity(1);
         let control = ctx.execute_best_transactions(
@@ -1406,7 +1261,7 @@ mod loop_level_fail_closed_tests {
         );
         assert!(matches!(control, Ok(None)), "control loop completes: {control:?}");
         assert_eq!(
-            LAST_SCREEN_DECISION.with(|d| d.get()),
+            LAST_SCREEN_DECISION.with(|d| d.borrow().clone()),
             Some(Screen::AuditPending),
             "control: the SAME candidate, run without a forced mismatch, screens to AuditPending"
         );
@@ -1420,6 +1275,316 @@ mod loop_level_fail_closed_tests {
             1,
             "control: the candidate now occupies the pending buffer"
         );
+    }
+
+    /// A `deny` rule matching the real ERC20 Transfer emitted by [`erc20_transfer_emitter_code`].
+    const RULE_DENY_BRIDGE_TRANSFER: &str = r#"{
+      "id": "deny-bridge-transfer",
+      "contract_address": null,
+      "origin": null,
+      "event_abis": {
+        "transfer": {
+          "type": "event", "name": "Transfer",
+          "inputs": [
+            { "name": "from", "type": "address", "indexed": true },
+            { "name": "to", "type": "address", "indexed": true },
+            { "name": "value", "type": "uint256", "indexed": false }
+          ],
+          "anonymous": false
+        }
+      },
+      "condition": {
+        "and": [
+          { "==": [{ "var": "transfer.address" }, "0x0202020202020202020202020202020202020202"] },
+          { "==": [{ "var": "transfer.from" }, "0x0101010101010101010101010101010101010101"] }
+        ]
+      },
+      "action": "deny"
+    }"#;
+
+    /// A signed value-bearing candidate that calls `TOKEN_X` (which emits the matching Transfer),
+    /// its pooled form, and a state with the funded sender and the emitter installed.
+    fn deny_record_candidate(
+    ) -> (Recovered<OpTransactionSigned>, OpPooledTransaction, State<CacheDB<EmptyDB>>) {
+        let signer = crate::tests::funded_signer();
+        let candidate = OpTypedTransaction::Eip1559(TxEip1559 {
+            chain_id: 1,
+            nonce: 0,
+            gas_limit: 200_000,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 0,
+            to: TxKind::Call(golden::token_x()),
+            value: U256::from(12_345u64),
+            ..Default::default()
+        });
+        let recovered = signer.sign_tx(candidate).expect("sign candidate");
+        let encoded_len = recovered.encode_2718_len();
+        let pooled = OpPooledTransaction::new(recovered.clone(), encoded_len);
+        let state = candidate_state(signer.address, erc20_transfer_emitter_code());
+        (recovered, pooled, state)
+    }
+
+    /// A state with the funded `sender` and `token_code` installed at `TOKEN_X`.
+    fn candidate_state(sender: Address, token_code: Vec<u8>) -> State<CacheDB<EmptyDB>> {
+        let mut cache = CacheDB::new(EmptyDB::default());
+        cache.insert_account_info(
+            sender,
+            AccountInfo { balance: U256::from(10u128.pow(18)), nonce: 0, ..Default::default() },
+        );
+        cache.insert_account_info(
+            golden::token_x(),
+            AccountInfo {
+                code: Some(Bytecode::new_raw(Bytes::from(token_code))),
+                ..Default::default()
+            },
+        );
+        State::builder().with_database(cache).with_bundle_update().build()
+    }
+
+    /// Asserts the transaction identity and raw evidence of a buffered `filter_deny` record:
+    /// `raw_tx` is exactly the txpool's cached EIP-2718 bytes, and from/to/nonce/value/hash are
+    /// the denied transaction's.
+    fn assert_record_identifies_tx(
+        record: &rcs_filter::DenyRecord,
+        ctx: &FlashblocksBuilderCtx,
+        tx: &Recovered<OpTransactionSigned>,
+        cached_raw: &Bytes,
+    ) {
+        let hash = format!("{:#x}", tx.tx_hash());
+        assert_eq!(record.record_id, format!("filter:{}:{hash}", ctx.chain_id()));
+        assert_eq!(record.record_type, "filter_deny");
+        assert_eq!(record.tx_type.as_deref(), Some("normal"));
+        assert_eq!(record.chain_id, ctx.chain_id());
+        assert_eq!(record.block_height, Some(ctx.block_number()));
+        assert_eq!(record.tx_hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(record.from, Some(format!("{:#x}", tx.signer()).to_ascii_lowercase()));
+        assert_eq!(record.to, Some(format!("{:#x}", golden::token_x()).to_ascii_lowercase()));
+        assert_eq!(record.nonce.as_deref(), Some("0"));
+        assert_eq!(record.value.as_deref(), Some("12345"));
+        assert_eq!(record.source_hash, None);
+        assert_eq!(cached_raw.as_ref(), tx.encoded_2718().as_slice(), "cache holds the tx's 2718");
+        assert_eq!(
+            record.raw_tx,
+            Some(format!("0x{}", alloy_primitives::hex::encode(cached_raw))),
+            "raw_tx reuses the txpool's cached EIP-2718 bytes"
+        );
+        assert_eq!(record.raw_tx_size, Some(cached_raw.len()));
+    }
+
+    #[tokio::test]
+    async fn loop_level_rule_deny_buffers_one_record_with_cached_raw_tx_and_rule_evidence() {
+        let rules =
+            load_rules(1, 7, vec![serde_json::from_str(RULE_DENY_BRIDGE_TRANSFER).unwrap()]);
+        let filter = Arc::new(FilterHandle::for_test(
+            FilterConfig { enabled: true, ..FilterConfig::default() },
+            rules,
+            Arc::new(SystemClock),
+        ));
+        let ctx = build_ctx(filter.clone());
+        let (tx, pooled, mut state) = deny_record_candidate();
+        // The production loop initialises this cache via `estimated_da_size` before the split.
+        let cached_raw = pooled.encoded_2718().clone();
+        let pool = testing_pool();
+        let limits =
+            TransactionLimits { block_gas: 30_000_000, block_da: None, block_da_footprint: None };
+
+        LAST_SCREEN_DECISION.with(|d| *d.borrow_mut() = None);
+        let mut best_txs = RecordingTxs { tx: Some(pooled), marked: Vec::new() };
+        let mut info = ExecutionInfo::with_capacity(1);
+        let result =
+            ctx.execute_best_transactions(&mut info, &mut state, &mut best_txs, &pool, limits);
+
+        assert!(matches!(result, Ok(None)), "loop completes: {result:?}");
+        assert!(
+            matches!(
+                LAST_SCREEN_DECISION.with(|d| d.borrow().clone()),
+                Some(Screen::DenyWithContext(_))
+            ),
+            "the candidate loop takes the rule-Deny branch"
+        );
+        assert!(info.executed_transactions.is_empty(), "denied tx is not included");
+        assert!(best_txs.marked.contains(&(tx.signer(), 0)));
+
+        let records = filter.deny_report_buffered_records();
+        assert_eq!(records.len(), 1, "exactly one deny record is buffered");
+        let record = &records[0];
+        assert_record_identifies_tx(record, &ctx, &tx, &cached_raw);
+        assert_eq!(record.deny_type.as_deref(), Some("deny_by_rule"));
+        assert_eq!(record.matched_rule_ids, Some(vec!["deny-bridge-transfer".to_owned()]));
+        assert_eq!(record.rules_content_version, Some(7));
+        assert_eq!(record.reason_code.as_deref(), Some("filter_rule_matched"));
+        assert_eq!(record.reason.as_deref(), Some("matched rule deny-bridge-transfer"));
+    }
+
+    #[tokio::test]
+    async fn loop_level_prescreen_audit_denied_drop_buffers_one_record_with_cached_raw_tx() {
+        let rules = load_rules(1, 3, vec![serde_json::from_str(golden::RULE_SCENARIO_A).unwrap()]);
+        let filter = Arc::new(FilterHandle::for_test(
+            FilterConfig { enabled: true, ..FilterConfig::default() },
+            rules,
+            Arc::new(SystemClock),
+        ));
+        let ctx = build_ctx(filter.clone());
+        let (tx, pooled, mut state) = deny_record_candidate();
+        let cached_raw = pooled.encoded_2718().clone();
+        let tx_hash = tx.tx_hash();
+        let pool = testing_pool();
+        let limits =
+            TransactionLimits { block_gas: 30_000_000, block_da: None, block_da_footprint: None };
+
+        // First pass: the audit rule buffers the candidate for adjudication; nothing is reported.
+        let mut best_txs = RecordingTxs { tx: Some(pooled.clone()), marked: Vec::new() };
+        let mut info = ExecutionInfo::with_capacity(1);
+        let first =
+            ctx.execute_best_transactions(&mut info, &mut state, &mut best_txs, &pool, limits);
+        assert!(matches!(first, Ok(None)), "first pass completes: {first:?}");
+        assert_eq!(filter.buffer_status(&tx_hash), Some(BufferStatus::NotSubmitted));
+        assert_eq!(filter.deny_report_buffered_len(), 0);
+
+        // RCS adjudicates `denied`, which tombstones the entry with its saved audit evidence.
+        filter.with_pool(|buffer| {
+            let generation = buffer.get(&tx_hash).expect("buffered").generation;
+            assert!(buffer
+                .apply_query_status_with_reason(
+                    &tx_hash,
+                    generation,
+                    "denied",
+                    Some("audit policy rejected"),
+                    &FilterConfig::default(),
+                    1_751_000_003,
+                )
+                .is_some());
+        });
+        assert_eq!(filter.buffer_status(&tx_hash), Some(BufferStatus::Dropped));
+
+        // Second pass: PreScreen drops the tombstoned candidate before simulation and reports it.
+        LAST_SCREEN_DECISION.with(|d| *d.borrow_mut() = None);
+        let mut best_txs = RecordingTxs { tx: Some(pooled), marked: Vec::new() };
+        let mut info = ExecutionInfo::with_capacity(1);
+        let second =
+            ctx.execute_best_transactions(&mut info, &mut state, &mut best_txs, &pool, limits);
+        assert!(matches!(second, Ok(None)), "second pass completes: {second:?}");
+        assert_eq!(
+            LAST_SCREEN_DECISION.with(|d| d.borrow().clone()),
+            None,
+            "the PreScreen drop happens before simulation/screening"
+        );
+        assert!(info.executed_transactions.is_empty());
+        assert!(best_txs.marked.contains(&(tx.signer(), 0)));
+
+        let records = filter.deny_report_buffered_records();
+        assert_eq!(records.len(), 1, "exactly one deny record is buffered");
+        let record = &records[0];
+        assert_record_identifies_tx(record, &ctx, &tx, &cached_raw);
+        assert_eq!(record.deny_type.as_deref(), Some("deny_by_audit"));
+        assert_eq!(
+            record.matched_rule_ids,
+            Some(vec!["risk-check-erc20-tokenx-bridge".to_owned()])
+        );
+        assert_eq!(record.rules_content_version, Some(3));
+        assert_eq!(record.reason_code.as_deref(), Some("rcs_audit_denied"));
+        assert_eq!(record.reason.as_deref(), Some("audit policy rejected"));
+    }
+
+    /// A `deny` rule for the Transfer the rogue emitter sends to `0x0909..`.
+    const RULE_DENY_TRANSFER_TO_ROGUE: &str = r#"{
+      "id": "deny-transfer-to-rogue",
+      "event_abis": {
+        "transfer": {
+          "type": "event", "name": "Transfer",
+          "inputs": [
+            { "name": "from", "type": "address", "indexed": true },
+            { "name": "to", "type": "address", "indexed": true },
+            { "name": "value", "type": "uint256", "indexed": false }
+          ],
+          "anonymous": false
+        }
+      },
+      "condition": { "==": [{ "var": "transfer.to" }, "0x0909090909090909090909090909090909090909"] },
+      "action": "deny"
+    }"#;
+
+    /// Owner spec §4.4 on the real candidate loop: a timed-out-allow audit transaction whose
+    /// re-check now hits a deny rule is excluded from the block, and the terminal Drop buffers
+    /// exactly one `filter_deny` record with the saved rule evidence and the original tx's raw
+    /// bytes and identity.
+    #[tokio::test]
+    async fn loop_level_timed_out_allow_local_deny_buffers_one_record_with_rule_evidence() {
+        let rules = load_rules(
+            1,
+            5,
+            vec![
+                serde_json::from_str(golden::RULE_SCENARIO_A).unwrap(),
+                serde_json::from_str(RULE_DENY_TRANSFER_TO_ROGUE).unwrap(),
+            ],
+        );
+        assert!(rules.rejected.is_empty(), "{:?}", rules.rejected);
+        let start = 1_751_000_000;
+        let filter = Arc::new(FilterHandle::for_test(
+            FilterConfig { enabled: true, ..FilterConfig::default() },
+            rules,
+            Arc::new(rcs_filter::test_support::TestClock::new(start)),
+        ));
+        let ctx = build_ctx(filter.clone());
+        let (tx, pooled, mut state) = deny_record_candidate();
+        let cached_raw = pooled.encoded_2718().clone();
+        let tx_hash = tx.tx_hash();
+        let pool = testing_pool();
+        let limits =
+            TransactionLimits { block_gas: 30_000_000, block_da: None, block_da_footprint: None };
+
+        // First pass: the audit rule buffers the candidate; RCS then never answers and the
+        // cumulative deadline releases it fail-open (TimedOutAllow).
+        let mut best_txs = RecordingTxs { tx: Some(pooled.clone()), marked: Vec::new() };
+        let mut info = ExecutionInfo::with_capacity(1);
+        let first =
+            ctx.execute_best_transactions(&mut info, &mut state, &mut best_txs, &pool, limits);
+        assert!(matches!(first, Ok(None)), "first pass completes: {first:?}");
+        assert_eq!(filter.buffer_status(&tx_hash), Some(BufferStatus::NotSubmitted));
+        filter.with_pool(|buffer| {
+            assert_eq!(buffer.check_timeouts(&FilterConfig::default(), start + 91).len(), 1)
+        });
+        assert_eq!(filter.buffer_status(&tx_hash), Some(BufferStatus::TimedOutAllow));
+        assert_eq!(filter.deny_report_buffered_len(), 0);
+
+        // Second pass: this execution's Transfer goes to the rogue recipient, so the re-check
+        // against the saved snapshot matches the local deny rule.
+        let mut rogue_state = candidate_state(
+            tx.signer(),
+            erc20_transfer_emitter_code_to(Address::repeat_byte(0x09)),
+        );
+        LAST_SCREEN_DECISION.with(|d| *d.borrow_mut() = None);
+        let mut best_txs = RecordingTxs { tx: Some(pooled), marked: Vec::new() };
+        let mut info = ExecutionInfo::with_capacity(1);
+        let second = ctx.execute_best_transactions(
+            &mut info,
+            &mut rogue_state,
+            &mut best_txs,
+            &pool,
+            limits,
+        );
+        assert!(matches!(second, Ok(None)), "second pass completes: {second:?}");
+        assert!(
+            matches!(
+                LAST_SCREEN_DECISION.with(|d| d.borrow().clone()),
+                Some(Screen::DropWithContext(Some(_)))
+            ),
+            "the re-check deny reaches the builder as DropWithContext(Some(_))"
+        );
+        assert!(info.executed_transactions.is_empty(), "the denied tx is not included");
+        assert!(info.receipts.is_empty(), "no receipt for the denied tx");
+        assert!(best_txs.marked.contains(&(tx.signer(), 0)));
+        assert_eq!(filter.buffer_status(&tx_hash), Some(BufferStatus::Dropped));
+
+        let records = filter.deny_report_buffered_records();
+        assert_eq!(records.len(), 1, "exactly one deny record is buffered");
+        let record = &records[0];
+        assert_record_identifies_tx(record, &ctx, &tx, &cached_raw);
+        assert_eq!(record.deny_type.as_deref(), Some("deny_by_rule"));
+        assert_eq!(record.matched_rule_ids, Some(vec!["deny-transfer-to-rogue".to_owned()]));
+        assert_eq!(record.rules_content_version, Some(5));
+        assert_eq!(record.reason_code.as_deref(), Some("filter_rule_matched"));
+        assert_eq!(record.reason.as_deref(), Some("matched rule deny-transfer-to-rogue"));
     }
 
     /// Panic-safe RAII guard for the `FORCE_CREATE_ADDRESS_MISMATCH` test seam: arms the flag on
@@ -1517,7 +1682,7 @@ mod loop_level_fail_closed_tests {
         let (nonce_before, balance_before) = (before.nonce, before.balance);
 
         // ===== FAIL-CLOSED RUN =====
-        LAST_SCREEN_DECISION.with(|d| d.set(None));
+        LAST_SCREEN_DECISION.with(|d| *d.borrow_mut() = None);
         let mut best_txs = RecordingTxs { tx: Some(pooled.clone()), marked: Vec::new() };
         let mut info = ExecutionInfo::with_capacity(1);
         let result = {
@@ -1538,7 +1703,7 @@ mod loop_level_fail_closed_tests {
         // The fail-closed chain ends in a DENY decision, observed directly through the decision
         // seam (never inferred from mark_invalid / txpool removal, which Screen::Drop shares).
         assert_eq!(
-            LAST_SCREEN_DECISION.with(|d| d.get()),
+            LAST_SCREEN_DECISION.with(|d| d.borrow().clone()),
             Some(Screen::Deny),
             "the real CreateAddressMismatch must fail closed to Screen::Deny on the candidate loop"
         );
@@ -1577,7 +1742,7 @@ mod loop_level_fail_closed_tests {
         // Without the seam the CREATE completes consistently, the captured stream carries the real
         // ERC20 Transfer, and RULE_SCENARIO_A matches → AuditPending → a BufferEntry appears. This
         // is what makes the buffer-absence assertion above evidence that screen_tx was skipped.
-        LAST_SCREEN_DECISION.with(|d| d.set(None));
+        LAST_SCREEN_DECISION.with(|d| *d.borrow_mut() = None);
         let mut best_txs_ctrl = RecordingTxs { tx: Some(pooled), marked: Vec::new() };
         let mut info_ctrl = ExecutionInfo::with_capacity(1);
         let control = ctx.execute_best_transactions(
@@ -1589,7 +1754,7 @@ mod loop_level_fail_closed_tests {
         );
         assert!(matches!(control, Ok(None)), "control loop completes: {control:?}");
         assert_eq!(
-            LAST_SCREEN_DECISION.with(|d| d.get()),
+            LAST_SCREEN_DECISION.with(|d| d.borrow().clone()),
             Some(Screen::AuditPending),
             "control: the SAME candidate, run without a forced mismatch, screens to AuditPending"
         );
@@ -1725,7 +1890,7 @@ mod loop_level_fail_closed_tests {
         let before = state.basic(signer.address).expect("db read").expect("sender funded");
         let (nonce_before, balance_before) = (before.nonce, before.balance);
 
-        LAST_SCREEN_DECISION.with(|d| d.set(None));
+        LAST_SCREEN_DECISION.with(|d| *d.borrow_mut() = None);
         let mut best_txs = RecordingTxs { tx: Some(pooled), marked: Vec::new() };
         let mut info = ExecutionInfo::with_capacity(1);
         let result =
@@ -1733,7 +1898,7 @@ mod loop_level_fail_closed_tests {
         assert!(matches!(result, Ok(None)), "loop completes without cancellation: {result:?}");
 
         assert_eq!(
-            LAST_SCREEN_DECISION.with(|d| d.get()),
+            LAST_SCREEN_DECISION.with(|d| d.borrow().clone()),
             Some(Screen::Deny),
             "the real native LimitExceeded must fail closed to Screen::Deny on the candidate loop"
         );
@@ -1778,14 +1943,14 @@ mod loop_level_fail_closed_tests {
             .with_hash(candidate_hash2);
         pool2.add_transaction(TransactionOrigin::External, mock2).await.unwrap();
 
-        LAST_SCREEN_DECISION.with(|d| d.set(None));
+        LAST_SCREEN_DECISION.with(|d| *d.borrow_mut() = None);
         let mut best_txs2 = RecordingTxs { tx: Some(pooled2), marked: Vec::new() };
         let mut info2 = ExecutionInfo::with_capacity(1);
         let control =
             ctx2.execute_best_transactions(&mut info2, &mut state2, &mut best_txs2, &pool2, limits);
         assert!(matches!(control, Ok(None)), "control loop completes: {control:?}");
         assert_eq!(
-            LAST_SCREEN_DECISION.with(|d| d.get()),
+            LAST_SCREEN_DECISION.with(|d| d.borrow().clone()),
             Some(Screen::AuditPending),
             "control: exactly N=2 observations under budget 2 must NOT deny"
         );

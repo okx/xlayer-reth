@@ -28,20 +28,47 @@ std::thread_local! {
 }
 
 /// Outcome of matching one transaction against a rule set.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum MatchOutcome {
     /// No rule requires action → package normally.
     Allow,
     /// At least one `deny` rule matched → drop the whole tx immediately.
     Deny,
+    /// Context-bearing form used by the filter handle and audit reporting.
+    DenyWithContext { matched_rule_ids: Vec<String>, reason_code: &'static str, reason: String },
     /// One or more `audit` rules matched (no deny) → submit to RCS.
     Audit {
         /// `{ audit_type: [ActionItem] }` grouped for the submit payload.
         actions: BTreeMap<String, Vec<ActionItem>>,
+        /// Rules whose physical events caused this audit decision.
+        matched_rule_ids: Vec<String>,
         /// Merged timeout fallback across matched audit rules (deny is stricter).
         timeout_action: TimeoutAction,
     },
 }
+
+impl PartialEq for MatchOutcome {
+    fn eq(&self, other: &Self) -> bool {
+        use MatchOutcome::*;
+        match (self, other) {
+            (Allow, Allow)
+            | (Deny, Deny)
+            | (Deny, DenyWithContext { .. })
+            | (DenyWithContext { .. }, Deny) => true,
+            (
+                DenyWithContext { matched_rule_ids: a, reason_code: ac, reason: ar },
+                DenyWithContext { matched_rule_ids: b, reason_code: bc, reason: br },
+            ) => a == b && ac == bc && ar == br,
+            (
+                Audit { actions: a, matched_rule_ids: ai, timeout_action: at },
+                Audit { actions: b, matched_rule_ids: bi, timeout_action: bt },
+            ) => a == b && ai == bi && at == bt,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for MatchOutcome {}
 
 /// A failure detected before visiting complete bindings: either a resource budget, or an
 /// observation set that cannot be adjudicated. Every variant fails closed at the caller — none of
@@ -113,7 +140,11 @@ pub fn evaluate(rules: &RuleSet, input: &ScreenInput) -> MatchOutcome {
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::warn!(target: "rcs_filter", %error, "matching budget exceeded; failing closed");
-            MatchOutcome::Deny
+            MatchOutcome::DenyWithContext {
+                matched_rule_ids: Vec::new(),
+                reason_code: "matching_budget_exceeded",
+                reason: error.to_string(),
+            }
         }
     }
 }
@@ -128,6 +159,7 @@ fn evaluate_checked(
     // multiple times.
     let mut actions_by_log = ActionsByLog::new();
     let mut has_audit = false;
+    let mut audit_rule_ids = BTreeSet::new();
     let mut timeout_action = TimeoutAction::Allow;
     let mut complete_binding_count = 0usize;
 
@@ -188,13 +220,16 @@ fn evaluate_checked(
         // The budget covers the full event x callstack product, not each family separately:
         // bounding them independently would still let a handful of selectors and a handful of
         // events enumerate a large combination count.
-        let rule_binding_count = checked_binding_count(
+        let Some(rule_binding_count) = checked_binding_count(
             candidates.iter().map(Vec::len).chain(frame_candidates.iter().map(Vec::len)),
-        )
-        .ok_or_else(|| MatchError::BindingCountOverflow { rule_id: rule.id.clone() })?;
-        complete_binding_count = complete_binding_count
-            .checked_add(rule_binding_count)
-            .ok_or_else(|| MatchError::BindingCountOverflow { rule_id: rule.id.clone() })?;
+        ) else {
+            return Err(MatchError::BindingCountOverflow { rule_id: rule.id.clone() });
+        };
+        let Some(next_binding_count) = complete_binding_count.checked_add(rule_binding_count)
+        else {
+            return Err(MatchError::BindingCountOverflow { rule_id: rule.id.clone() });
+        };
+        complete_binding_count = next_binding_count;
         if complete_binding_count > max_event_bindings {
             return Err(MatchError::BindingBudgetExceeded {
                 rule_id: rule.id.clone(),
@@ -217,7 +252,8 @@ fn evaluate_checked(
                     return ControlFlow::Continue(());
                 }
 
-                // Stage three: action merge with deny short-circuit.
+                // Stage three: deny short-circuits with its rule evidence; audit actions merge
+                // across all matching rules.
                 match rule.action {
                     Action::Deny => {
                         tracing::warn!(
@@ -236,7 +272,7 @@ fn evaluate_checked(
                             log_count = input.logs.len(),
                             "XL_RCS_ALERT RCS denied transaction"
                         );
-                        ControlFlow::Break(MatchOutcome::Deny)
+                        ControlFlow::Break(deny_outcome(&rule.id))
                     }
                     Action::Allow => ControlFlow::Continue(()),
                     Action::Audit => {
@@ -246,6 +282,7 @@ fn evaluate_checked(
                             return ControlFlow::Continue(());
                         }
                         has_audit = true;
+                        audit_rule_ids.insert(rule.id.clone());
                         timeout_action = timeout_action.stricter(rule.audit_timeout_action);
                         for audit_type in &rule.audit_types {
                             let by_log = actions_by_log.entry(audit_type.clone()).or_default();
@@ -275,11 +312,24 @@ fn evaluate_checked(
             .into_iter()
             .map(|(audit_type, by_log)| (audit_type, by_log.into_values().collect()))
             .collect();
-        MatchOutcome::Audit { actions, timeout_action }
+        MatchOutcome::Audit {
+            actions,
+            matched_rule_ids: audit_rule_ids.into_iter().collect(),
+            timeout_action,
+        }
     } else {
         MatchOutcome::Allow
     };
     Ok(outcome)
+}
+
+fn deny_outcome(rule_id: &str) -> MatchOutcome {
+    let matched_rule_ids = vec![rule_id.to_owned()];
+    MatchOutcome::DenyWithContext {
+        reason: format!("matched rule {rule_id}"),
+        matched_rule_ids,
+        reason_code: "filter_rule_matched",
+    }
 }
 
 /// Whether any declared event of this rule produced no physical match.
@@ -1226,7 +1276,7 @@ mod tests {
     }
 
     #[test]
-    fn deny_stops_remaining_candidate_scan() {
+    fn deny_preserves_short_circuit_and_carries_rule_evidence() {
         let mut deny = erc20_audit_rule("deny-first", "transfer");
         deny.action = Action::Deny;
         let rules = load_rules(1, 1, vec![deny, erc20_audit_rule("audit-later", "transfer")]);
@@ -1237,7 +1287,14 @@ mod tests {
             golden::one_token(),
         )];
         reset_decode_attempts();
-        assert_eq!(evaluate(&rules, &transfer_input(&logs)), MatchOutcome::Deny);
+        assert_eq!(
+            evaluate(&rules, &transfer_input(&logs)),
+            MatchOutcome::DenyWithContext {
+                matched_rule_ids: vec!["deny-first".into()],
+                reason_code: "filter_rule_matched",
+                reason: "matched rule deny-first".into(),
+            }
+        );
         assert_eq!(decode_attempts(), 1);
     }
 

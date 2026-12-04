@@ -15,7 +15,9 @@ use crate::{
     metrics::{tokio::FlashblocksTaskMetrics, BuilderMetrics},
     traits::{NodeBounds, PoolBounds},
 };
+use alloy_consensus::Transaction as _;
 use eyre::WrapErr as _;
+use reth_transaction_pool::PoolTransaction;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use reth_basic_payload_builder::BasicPayloadJobGeneratorConfig;
@@ -243,26 +245,51 @@ impl FlashblocksServiceBuilder {
     }
 }
 
-fn discard_transaction<Pool: TransactionPool>(
+fn discard_transaction<Pool>(
     filter: &rcs_filter::FilterHandle,
     tx_pool: &Pool,
     hash: alloy_primitives::B256,
     generation: u64,
-) -> bool {
-    let Some(removed) = filter
-        .with_dropped_lifecycle(&hash, generation, || tx_pool.remove_transaction(hash).is_some())
+) -> bool
+where
+    Pool: TransactionPool,
+    Pool::Transaction: PoolTransaction,
+{
+    let Some((Some(removed), deny_context)) =
+        filter.with_dropped_lifecycle(&hash, generation, |context| {
+            (tx_pool.remove_transaction(hash), context)
+        })
     else {
         return false;
     };
-    filter.record_txpool_discard(removed);
+    filter.record_txpool_discard(true);
+    if let Some((context, block_height)) = deny_context {
+        let (raw_tx, tx) = removed.transaction.clone().into_consensus_with2718().split();
+        filter.record_deny(
+            rcs_filter::DenyTransaction {
+                chain_id: tx.chain_id().unwrap_or_default(),
+                block_height,
+                tx_hash: hash,
+                from: tx.signer(),
+                to: tx.to(),
+                nonce: tx.nonce(),
+                value: tx.value(),
+            },
+            context,
+            raw_tx.as_ref(),
+        );
+    }
     true
 }
 
-async fn run_terminal_discard<Pool: TransactionPool + Unpin + 'static>(
+async fn run_terminal_discard<Pool>(
     filter: Arc<rcs_filter::FilterHandle>,
     tx_pool: Pool,
     mut terminal_events: tokio::sync::broadcast::Receiver<rcs_filter::TerminalEvent>,
-) {
+) where
+    Pool: TransactionPool + Unpin + 'static,
+    Pool::Transaction: PoolTransaction,
+{
     let mut new_transactions = tx_pool.new_transactions_listener_for(TransactionListenerKind::All);
     let mut dropped = filter.dropped_lifecycles().into_iter().collect::<HashMap<_, _>>();
     let mut reconciliation = tokio::time::interval(Duration::from_secs(1));
@@ -329,11 +356,14 @@ fn reconcile_absent_non_terminal<Pool: TransactionPool>(
         .count()
 }
 
-fn reconcile_dropped<Pool: TransactionPool>(
+fn reconcile_dropped<Pool>(
     filter: &rcs_filter::FilterHandle,
     tx_pool: &Pool,
     lifecycles: &HashMap<alloy_primitives::B256, u64>,
-) {
+) where
+    Pool: TransactionPool,
+    Pool::Transaction: PoolTransaction,
+{
     for (hash, generation) in lifecycles {
         discard_transaction(filter, tx_pool, *hash, *generation);
     }
@@ -478,6 +508,7 @@ mod rcs_txpool_tests {
         })
         .await
         .unwrap();
+        assert_eq!(filter_for_screen.deny_report_buffered_len(), 1);
         assert!(pool.get(&child_hash).is_some());
         assert_eq!(pool.pending_and_queued_txn_count(), (0, 1));
 

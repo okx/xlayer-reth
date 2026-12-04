@@ -16,9 +16,10 @@ use crate::capture::{
     CallstackCaptureConfig, CaptureInvariantError, CaptureOutcome, ObservationBudget,
     RcsInspectorConfig,
 };
-use crate::client::RcsClient;
+use crate::client::{DenyRecord, RcsClient};
 use crate::clock::Clock;
 use crate::config::FilterConfig;
+use crate::deny::DenyBuffer;
 use crate::matching::{self, MatchOutcome};
 use crate::metrics::RcsFilterMetrics;
 use crate::pool::{BufferEntry, BufferPool, BufferStatus, Resolution};
@@ -44,15 +45,19 @@ pub enum TerminalReason {
 }
 
 /// The screening decision returned to the builder hot path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Screen {
     /// Package normally (no rule required action, or an already-approved-and-consistent tx).
     Allow,
     /// Exclude via `mark_invalid` (a `deny` rule matched).
     Deny,
+    /// A terminal deny carrying audit evidence for the reporting path.
+    DenyWithContext(DenyContext),
     /// Permanently discard an audit transaction from the transaction pool after a terminal
     /// rejection (`denied`, `outdated`, fail-close, or consistency mismatch).
     Drop,
+    /// A terminal drop that may carry an audit denial context.
+    DropWithContext(Option<DenyContext>),
     /// Skip this round (do not commit, do not `mark_invalid`); tx stays in the pool for a
     /// later round while its audit adjudication proceeds.
     AuditPending,
@@ -61,7 +66,7 @@ pub enum Screen {
 }
 
 /// Cheap status-only decision made before EVM execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum PreScreen {
     /// Execute the transaction and run the authoritative post-execution screen.
     Execute,
@@ -69,6 +74,70 @@ pub enum PreScreen {
     Defer,
     /// Permanently rejected: remove it from txpool without executing it.
     Drop,
+    /// A pre-screen terminal drop that may carry an audit denial context.
+    DropWithContext(Option<DenyContext>),
+}
+
+impl PartialEq for Screen {
+    fn eq(&self, other: &Self) -> bool {
+        use Screen::*;
+        matches!(
+            (self, other),
+            (Allow, Allow)
+                | (Deny, Deny)
+                | (Deny, DenyWithContext(_))
+                | (DenyWithContext(_), Deny)
+                | (DenyWithContext(_), DenyWithContext(_))
+                | (Drop, Drop)
+                | (Drop, DropWithContext(_))
+                | (DropWithContext(_), Drop)
+                | (DropWithContext(_), DropWithContext(_))
+                | (AuditPending, AuditPending)
+                | (AuditApproved, AuditApproved)
+        )
+    }
+}
+
+impl Eq for Screen {}
+
+impl PartialEq for PreScreen {
+    fn eq(&self, other: &Self) -> bool {
+        use PreScreen::*;
+        matches!(
+            (self, other),
+            (Execute, Execute)
+                | (Defer, Defer)
+                | (Drop, Drop)
+                | (Drop, DropWithContext(_))
+                | (DropWithContext(_), Drop)
+                | (DropWithContext(_), DropWithContext(_))
+        )
+    }
+}
+
+impl Eq for PreScreen {}
+
+/// Small, stable decision evidence associated with a terminal deny/drop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DenyContext {
+    pub tx_type: String,
+    pub deny_type: String,
+    pub matched_rule_ids: Vec<String>,
+    pub rules_content_version: u64,
+    pub reason_code: String,
+    pub reason: String,
+}
+
+/// Transaction fields captured by the builder at an existing terminal Deny/Drop branch.
+#[derive(Debug, Clone)]
+pub struct DenyTransaction {
+    pub chain_id: u64,
+    pub block_height: u64,
+    pub tx_hash: B256,
+    pub from: Address,
+    pub to: Option<Address>,
+    pub nonce: u64,
+    pub value: U256,
 }
 
 /// Why the builder locally denied a transaction before rule evaluation, driven by its native
@@ -132,6 +201,8 @@ pub(crate) struct Shared {
     pub ready: Arc<AtomicBool>,
     pub terminal_events: tokio::sync::broadcast::Sender<TerminalEvent>,
     pub metrics: RcsFilterMetrics,
+    pub deny_buffer: Arc<Mutex<DenyBuffer>>,
+    pub deny_notify: Arc<tokio::sync::Notify>,
 }
 
 impl Shared {
@@ -224,6 +295,23 @@ impl std::fmt::Debug for FilterHandle {
 /// for structured overflow logging. It NEVER returns rule ids or binding/transfer content — only
 /// the numeric budget counts. A count-overflow (usize multiplication overflow) reports
 /// `observed_count = usize::MAX` against the configured limit.
+/// Evidence of a confirmed `deny` rule hit, evaluated against the snapshot of `content_version`.
+fn rule_deny_context(
+    matched_rule_ids: Vec<String>,
+    content_version: u64,
+    reason_code: &'static str,
+    reason: String,
+) -> DenyContext {
+    DenyContext {
+        tx_type: "normal".into(),
+        deny_type: "deny_by_rule".into(),
+        matched_rule_ids,
+        rules_content_version: content_version,
+        reason_code: reason_code.into(),
+        reason,
+    }
+}
+
 fn binding_overflow_counts(
     error: &matching::MatchError,
     configured_limit: usize,
@@ -250,6 +338,10 @@ impl FilterHandle {
         let metrics = RcsFilterMetrics::default();
         metrics.rules_ready.set(0.0);
         metrics.rules_content_version.set(0.0);
+        let deny_buffer = Arc::new(Mutex::new(DenyBuffer::new(
+            config.deny_buffer_max_records,
+            config.deny_buffer_max_bytes,
+        )));
         let shared = Shared {
             config,
             rules: Arc::new(RwLock::new(Arc::new(RuleSet::default()))),
@@ -258,6 +350,8 @@ impl FilterHandle {
             ready: Arc::new(AtomicBool::new(false)),
             terminal_events,
             metrics,
+            deny_buffer,
+            deny_notify: Arc::new(tokio::sync::Notify::new()),
         };
         let workers = crate::worker::spawn(shared.clone(), client);
         Arc::new(Self { shared, workers })
@@ -269,9 +363,27 @@ impl FilterHandle {
         self.shared.ready.load(Ordering::Acquire)
     }
 
+    /// Whether Deny / Force Tx interception reporting runs (filter enabled and the independent
+    /// `deny_report_enabled` switch on). Screening decisions never depend on it.
+    pub fn deny_reporting_active(&self) -> bool {
+        self.shared.config.deny_reporting_active()
+    }
+
     /// Number of transactions currently buffered awaiting adjudication.
     pub fn buffered_len(&self) -> usize {
         self.shared.pool_lock().len()
+    }
+
+    /// Number of queued/in-flight deny records (test-only observability).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn deny_report_buffered_len(&self) -> usize {
+        self.shared.deny_buffer.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Queued/in-flight deny records in FIFO order (test-only observability).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn deny_report_buffered_records(&self) -> Vec<crate::client::DenyRecord> {
+        self.shared.deny_buffer.lock().unwrap_or_else(|e| e.into_inner()).records()
     }
 
     /// The configured maximum internal native-transfer observation candidates per transaction.
@@ -374,7 +486,33 @@ impl FilterHandle {
             Ok(outcome) => outcome,
             Err(error) => {
                 self.record_match_failure(input, &error);
-                return Screen::Deny;
+                let matched_rule_ids = match &error {
+                    matching::MatchError::BindingCountOverflow { rule_id }
+                    | matching::MatchError::BindingBudgetExceeded { rule_id, .. }
+                    | matching::MatchError::ObservationsUnavailable { rule_id, .. }
+                    | matching::MatchError::ObservationSnapshotMismatch { rule_id } => {
+                        vec![rule_id.clone()]
+                    }
+                };
+                return Screen::DenyWithContext(DenyContext {
+                    tx_type: "normal".into(),
+                    // Main RCS currently accepts the established deny_type vocabulary only.
+                    // Keep the budget classification in reason_code and the diagnostic reason.
+                    deny_type: "other".into(),
+                    matched_rule_ids,
+                    rules_content_version: rules.content_version,
+                    reason_code: match error.kind() {
+                        matching::MatchErrorKind::BindingBudget => "matching_budget_exceeded",
+                        matching::MatchErrorKind::ObservationsUnavailable => {
+                            "observations_unavailable"
+                        }
+                        matching::MatchErrorKind::ObservationSnapshotMismatch => {
+                            "observation_snapshot_mismatch"
+                        }
+                    }
+                    .into(),
+                    reason: error.to_string(),
+                });
             }
         };
         match outcome {
@@ -402,11 +540,25 @@ impl FilterHandle {
                 self.shared.metrics.allow_total.increment(1);
                 Screen::Allow
             }
+            MatchOutcome::DenyWithContext { matched_rule_ids, reason_code, reason } => {
+                self.shared.metrics.deny_total.increment(1);
+                Screen::DenyWithContext(rule_deny_context(
+                    matched_rule_ids,
+                    rules.content_version,
+                    reason_code,
+                    reason,
+                ))
+            }
             MatchOutcome::Deny => {
                 self.shared.metrics.deny_total.increment(1);
-                Screen::Deny
+                Screen::DenyWithContext(rule_deny_context(
+                    Vec::new(),
+                    rules.content_version,
+                    "filter_rule_matched",
+                    "matched deny rule".into(),
+                ))
             }
-            MatchOutcome::Audit { actions, timeout_action } => {
+            MatchOutcome::Audit { actions, matched_rule_ids, timeout_action } => {
                 let now = self.shared.clock.now_unix();
                 let quota_consistency_hash = quota_hash::encode_and_hash(&actions);
                 let entry = BufferEntry {
@@ -418,6 +570,9 @@ impl FilterHandle {
                     block_height: input.block_height,
                     status: BufferStatus::NotSubmitted,
                     actions,
+                    matched_rule_ids,
+                    rules_content_version: rules.content_version,
+                    deny_context: None,
                     rule_snapshot: rules,
                     quota_consistency_hash,
                     timeout_action,
@@ -460,7 +615,16 @@ impl FilterHandle {
                 };
                 self.screen_tx_with_snapshot(&input, pinned)
             }
-            failure => self.capture_failure_decision(tx.tx_hash, failure).unwrap_or(Screen::Deny),
+            failure => self.capture_failure_decision(tx.tx_hash, failure).unwrap_or_else(|| {
+                Screen::DenyWithContext(DenyContext {
+                    tx_type: "normal".into(),
+                    deny_type: "other".into(),
+                    matched_rule_ids: Vec::new(),
+                    rules_content_version: pinned.content_version,
+                    reason_code: "filter_internal_error".into(),
+                    reason: "capture failed".into(),
+                })
+            }),
         }
     }
 
@@ -486,9 +650,25 @@ impl FilterHandle {
                     "XL_RCS_ALERT RCS capture failed closed: no rule snapshot was pinned for this block"
                 );
                 self.record_local_deny(LocalDenyReason::ObservationInvariant);
-                Screen::Deny
+                Screen::DenyWithContext(DenyContext {
+                    tx_type: "normal".into(),
+                    deny_type: "other".into(),
+                    matched_rule_ids: Vec::new(),
+                    rules_content_version: 0,
+                    reason_code: "filter_internal_error".into(),
+                    reason: "capture failed".into(),
+                })
             }
-            failure => self.capture_failure_decision(tx_hash, failure).unwrap_or(Screen::Deny),
+            failure => self.capture_failure_decision(tx_hash, failure).unwrap_or_else(|| {
+                Screen::DenyWithContext(DenyContext {
+                    tx_type: "normal".into(),
+                    deny_type: "other".into(),
+                    matched_rule_ids: Vec::new(),
+                    rules_content_version: 0,
+                    reason_code: "filter_internal_error".into(),
+                    reason: "capture failed".into(),
+                })
+            }),
         }
     }
 
@@ -533,7 +713,16 @@ impl FilterHandle {
                     ObservationBudget::NativeTransfer => LocalDenyReason::NativeTransferLimit,
                     ObservationBudget::Callstack => LocalDenyReason::CallstackObservationLimit,
                 });
-                Some(Screen::Deny)
+                Some(Screen::DenyWithContext(DenyContext {
+                    tx_type: "normal".into(),
+                    deny_type: "other".into(),
+                    matched_rule_ids: Vec::new(),
+                    rules_content_version: 0,
+                    reason_code: reason.into(),
+                    reason: format!(
+                        "observation budget exceeded: attempted {attempted}, limit {limit}"
+                    ),
+                }))
             }
             // A frame-stack invariant failure means parentage is untrustworthy, so the observation
             // set cannot be adjudicated. Bounded to the depth/remaining count — never any frame
@@ -552,7 +741,14 @@ impl FilterHandle {
                     "XL_RCS_ALERT RCS capture failed closed"
                 );
                 self.record_local_deny(LocalDenyReason::ObservationInvariant);
-                Some(Screen::Deny)
+                Some(Screen::DenyWithContext(DenyContext {
+                    tx_type: "normal".into(),
+                    deny_type: "other".into(),
+                    matched_rule_ids: Vec::new(),
+                    rules_content_version: 0,
+                    reason_code: "callstack_invariant_failed".into(),
+                    reason: "callstack frame stack overflow".into(),
+                }))
             }
             CaptureOutcome::InvariantViolation {
                 reason: CaptureInvariantError::FrameStackUnbalanced { remaining },
@@ -568,7 +764,14 @@ impl FilterHandle {
                     "XL_RCS_ALERT RCS capture failed closed"
                 );
                 self.record_local_deny(LocalDenyReason::ObservationInvariant);
-                Some(Screen::Deny)
+                Some(Screen::DenyWithContext(DenyContext {
+                    tx_type: "normal".into(),
+                    deny_type: "other".into(),
+                    matched_rule_ids: Vec::new(),
+                    rules_content_version: 0,
+                    reason_code: "filter_internal_error".into(),
+                    reason: "observation invariant failed".into(),
+                }))
             }
             // `RealLogMismatch` is its OWN arm, emitting EXACTLY the four bounded fields —
             // `tx_hash`, `first_bad_index`, `observed`, `expected` — and NEVER the real-log list,
@@ -591,7 +794,14 @@ impl FilterHandle {
                     "XL_RCS_ALERT RCS capture failed closed"
                 );
                 self.record_local_deny(LocalDenyReason::ObservationInvariant);
-                Some(Screen::Deny)
+                Some(Screen::DenyWithContext(DenyContext {
+                    tx_type: "normal".into(),
+                    deny_type: "other".into(),
+                    matched_rule_ids: Vec::new(),
+                    rules_content_version: 0,
+                    reason_code: "filter_internal_error".into(),
+                    reason: "observation invariant failed".into(),
+                }))
             }
             // A successful CREATE returned an address that differed from the pre-derived expected
             // address. Fails closed with only the bounded `create_index` field (no addresses
@@ -610,7 +820,14 @@ impl FilterHandle {
                     "XL_RCS_ALERT RCS capture failed closed"
                 );
                 self.record_local_deny(LocalDenyReason::ObservationInvariant);
-                Some(Screen::Deny)
+                Some(Screen::DenyWithContext(DenyContext {
+                    tx_type: "normal".into(),
+                    deny_type: "other".into(),
+                    matched_rule_ids: Vec::new(),
+                    rules_content_version: 0,
+                    reason_code: "filter_internal_error".into(),
+                    reason: "observation invariant failed".into(),
+                }))
             }
             // An enabled filter receiving `Passthrough` is a state-machine bug: it stays a
             // `tx_hash`-only fail-closed log (no extra fields) and never falls back to raw logs.
@@ -628,7 +845,14 @@ impl FilterHandle {
                     "XL_RCS_ALERT RCS capture failed closed"
                 );
                 self.record_local_deny(LocalDenyReason::ObservationInvariant);
-                Some(Screen::Deny)
+                Some(Screen::DenyWithContext(DenyContext {
+                    tx_type: "normal".into(),
+                    deny_type: "other".into(),
+                    matched_rule_ids: Vec::new(),
+                    rules_content_version: 0,
+                    reason_code: "observation_invariant".into(),
+                    reason: "observation invariant failed".into(),
+                }))
             }
         }
     }
@@ -736,12 +960,20 @@ impl FilterHandle {
     /// Returns a status-only decision before EVM execution. Fresh and approved transactions still
     /// require execution because their logs determine the authoritative screening result.
     pub fn pre_screen(&self, tx_hash: &B256) -> PreScreen {
-        match self.shared.pool_lock().get(tx_hash).map(|entry| entry.status) {
-            None | Some(BufferStatus::Approved | BufferStatus::TimedOutAllow) => PreScreen::Execute,
-            Some(BufferStatus::Dropped) => PreScreen::Drop,
-            Some(BufferStatus::NotSubmitted | BufferStatus::Submitted | BufferStatus::Pending) => {
-                PreScreen::Defer
+        let state = self
+            .shared
+            .pool_lock()
+            .get(tx_hash)
+            .map(|entry| (entry.status, entry.deny_context.clone()));
+        match state {
+            None | Some((BufferStatus::Approved | BufferStatus::TimedOutAllow, _)) => {
+                PreScreen::Execute
             }
+            Some((BufferStatus::Dropped, context)) => PreScreen::DropWithContext(context),
+            Some((
+                BufferStatus::NotSubmitted | BufferStatus::Submitted | BufferStatus::Pending,
+                _,
+            )) => PreScreen::Defer,
         }
     }
 
@@ -796,11 +1028,14 @@ impl FilterHandle {
         &self,
         tx_hash: &B256,
         generation: u64,
-        action: impl FnOnce() -> R,
+        action: impl FnOnce(Option<(DenyContext, u64)>) -> R,
     ) -> Option<R> {
         let pool = self.shared.pool_lock();
         if pool.matches(tx_hash, generation, BufferStatus::Dropped) {
-            Some(action())
+            let deny_context = pool.get(tx_hash).and_then(|entry| {
+                entry.deny_context.clone().map(|context| (context, entry.block_height))
+            });
+            Some(action(deny_context))
         } else {
             None
         }
@@ -827,6 +1062,139 @@ impl FilterHandle {
         }
     }
 
+    /// Enqueues a real terminal denial. This method is synchronous and bounded; all network IO
+    /// is owned by the independent deny reporter task.
+    /// A no-op (nothing is queued) while Deny reporting is switched off.
+    pub fn record_deny(&self, tx: DenyTransaction, context: DenyContext, raw_tx: &[u8]) {
+        if !self.deny_reporting_active() {
+            return;
+        }
+        let raw_tx_size = raw_tx.len();
+        let raw_tx = (raw_tx_size <= self.shared.config.deny_record_max_raw_tx_bytes)
+            .then(|| format!("0x{}", alloy_primitives::hex::encode(raw_tx)));
+        let hash = format!("{:#x}", tx.tx_hash).to_ascii_lowercase();
+        let record = DenyRecord {
+            record_id: format!("filter:{}:{}", tx.chain_id, hash),
+            record_type: "filter_deny".into(),
+            tx_type: Some(context.tx_type),
+            deny_type: Some(context.deny_type),
+            chain_id: tx.chain_id,
+            block_height: Some(tx.block_height),
+            tx_hash: Some(hash),
+            source_hash: None,
+            from: Some(format!("{:#x}", tx.from).to_ascii_lowercase()),
+            to: tx.to.map(|address| format!("{address:#x}").to_ascii_lowercase()),
+            nonce: Some(tx.nonce.to_string()),
+            value: Some(tx.value.to_string()),
+            raw_tx,
+            raw_tx_size: Some(raw_tx_size),
+            rules_content_version: Some(context.rules_content_version),
+            matched_rule_ids: Some(context.matched_rule_ids),
+            filter_version: Some(env!("CARGO_PKG_VERSION").into()),
+            filter_instance_id: Some(
+                std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into()),
+            ),
+            reason_code: Some(context.reason_code),
+            reason: Some(context.reason),
+            detected_at: chrono::Utc::now().to_rfc3339(),
+            attributes: serde_json::Value::Object(Default::default()),
+        };
+        let mut buffer = self.shared.deny_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        match buffer.enqueue(record) {
+            Ok(()) => {
+                self.shared.metrics.deny_buffer_enqueued_total.increment(1);
+                self.shared.metrics.deny_buffer_records.set(buffer.len() as f64);
+                self.shared.metrics.deny_buffer_bytes.set(buffer.bytes() as f64);
+                self.shared.deny_notify.notify_one();
+            }
+            Err(record) => {
+                self.shared.metrics.deny_buffer_dropped_total.increment(1);
+                tracing::error!(
+                    target: "rcs_filter",
+                    alert = "XL_RCS_ALERT",
+                    record_id = %record.record_id,
+                    buffer_records = buffer.len(),
+                    buffer_bytes = buffer.bytes(),
+                    "Deny report buffer full; dropping audit record"
+                );
+            }
+        }
+    }
+
+    /// Enqueues a canonical failed-deposit observation in the same queue and reporter used by
+    /// ordinary filter denials. The caller only supplies data read from the executed block.
+    /// A no-op (nothing is queued) while Deny reporting is switched off.
+    pub fn record_force_tx_interception(
+        &self,
+        chain_id: u64,
+        block_number: u64,
+        block_hash: B256,
+        tx_hash: B256,
+        source_hash: B256,
+    ) {
+        if !self.deny_reporting_active() {
+            return;
+        }
+        let source = format!("{source_hash:#x}").to_ascii_lowercase();
+        let record = DenyRecord {
+            record_id: format!("force-tx-interception:{chain_id}:{source}"),
+            record_type: "force_tx_interception".into(),
+            tx_type: None,
+            deny_type: None,
+            chain_id,
+            block_height: Some(block_number),
+            tx_hash: Some(format!("{tx_hash:#x}").to_ascii_lowercase()),
+            source_hash: Some(source),
+            from: None,
+            to: None,
+            nonce: None,
+            value: None,
+            raw_tx: None,
+            raw_tx_size: None,
+            rules_content_version: None,
+            matched_rule_ids: None,
+            filter_version: None,
+            filter_instance_id: Some(
+                std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into()),
+            ),
+            reason_code: None,
+            reason: None,
+            detected_at: chrono::Utc::now().to_rfc3339(),
+            attributes: serde_json::json!({ "block_hash": format!("{block_hash:#x}") }),
+        };
+        let mut buffer = self.shared.deny_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        match buffer.enqueue(record) {
+            Ok(()) => {
+                self.shared.metrics.deny_buffer_enqueued_total.increment(1);
+                self.shared.metrics.deny_buffer_records.set(buffer.len() as f64);
+                self.shared.metrics.deny_buffer_bytes.set(buffer.bytes() as f64);
+                self.shared.deny_notify.notify_one();
+            }
+            Err(record) => {
+                self.shared.metrics.deny_buffer_dropped_total.increment(1);
+                tracing::error!(target: "rcs_filter", alert = "XL_RCS_ALERT", record_id = %record.record_id,
+                    buffer_records = buffer.len(), buffer_bytes = buffer.bytes(),
+                    "Deny report buffer full; dropping ForceTx interception record");
+            }
+        }
+    }
+
+    /// Runs one terminal-check commit under a single pool lock and reports whether this call moved
+    /// the exact lifecycle from `from` to `Dropped` (as opposed to observing a drop that a
+    /// concurrent query or re-check already applied).
+    fn finish_transition(
+        &self,
+        tx_hash: &B256,
+        generation: u64,
+        from: BufferStatus,
+        commit: impl FnOnce(&mut BufferPool) -> Option<BufferStatus>,
+    ) -> (Option<BufferStatus>, bool) {
+        let mut pool = self.shared.pool_lock();
+        let before = pool.get(tx_hash).filter(|e| e.generation == generation).map(|e| e.status);
+        let status = commit(&mut pool);
+        (status, before == Some(from) && status == Some(BufferStatus::Dropped))
+    }
+
     /// Handles a transaction that already has a buffer-pool entry (dedup short-circuit).
     /// Terminal tombstones map deterministically without re-screening; the in-flight and
     /// `Approved` cases are handled separately by the consistency check.
@@ -844,21 +1212,38 @@ impl FilterHandle {
             // the matcher on THIS execution against the saved snapshot; no quota-consistency gate,
             // no clock reset, no re-submit.
             BufferStatus::TimedOutAllow => {
-                let release = match matching::try_evaluate(
+                // `deny_context` is the evidence of a confirmed deny-rule hit; a matcher error is
+                // still fail-closed but carries none (it cannot prove a rule matched).
+                let (release, deny_context) = match matching::try_evaluate(
                     &rule_snapshot,
                     input,
                     self.shared.config.max_event_bindings_per_tx,
                 ) {
-                    Ok(MatchOutcome::Allow | MatchOutcome::Audit { .. }) => true,
-                    Ok(MatchOutcome::Deny) => {
+                    Ok(MatchOutcome::Allow | MatchOutcome::Audit { .. }) => (true, None),
+                    Ok(MatchOutcome::DenyWithContext { matched_rule_ids, reason_code, reason }) => {
                         // Bounded: tx hash and a fixed reason only.
                         tracing::warn!(
                             target: "rcs_filter",
                             tx_hash = %input.tx_hash,
                             "local deny matched on timed-out-allow re-check; dropping (Screen::Drop)"
                         );
-                        false
+                        let context = rule_deny_context(
+                            matched_rule_ids,
+                            rule_snapshot.content_version,
+                            reason_code,
+                            reason,
+                        );
+                        (false, Some(context))
                     }
+                    Ok(MatchOutcome::Deny) => (
+                        false,
+                        Some(rule_deny_context(
+                            Vec::new(),
+                            rule_snapshot.content_version,
+                            "filter_rule_matched",
+                            "matched deny rule".into(),
+                        )),
+                    ),
                     Err(error) => {
                         let (attempted, limit) = binding_overflow_counts(
                             &error,
@@ -872,15 +1257,22 @@ impl FilterHandle {
                             limit = limit,
                             "screening failed closed during timed-out-allow re-check"
                         );
-                        false
+                        (false, None)
                     }
                 };
                 let now = self.shared.clock.now_unix();
-                let status = self.shared.pool_lock().finish_timed_out_allow_recheck(
+                let (status, dropped_here) = self.finish_transition(
                     &input.tx_hash,
                     generation,
-                    release,
-                    now,
+                    BufferStatus::TimedOutAllow,
+                    |pool| {
+                        pool.finish_timed_out_allow_recheck(
+                            &input.tx_hash,
+                            generation,
+                            release,
+                            now,
+                        )
+                    },
                 );
                 if !release {
                     self.shared.update_buffer_metric();
@@ -895,7 +1287,9 @@ impl FilterHandle {
                             self.shared.metrics.timed_out_allow_recheck_drop_total.increment(1);
                         }
                         self.shared.metrics.drop_total.increment(1);
-                        Screen::Drop
+                        // Only the call that performed this local-deny transition reports it, so a
+                        // concurrent re-check of the same lifecycle cannot emit a second record.
+                        Screen::DropWithContext(deny_context.filter(|_| dropped_here))
                     }
                     _ => Screen::AuditPending,
                 }
@@ -912,7 +1306,12 @@ impl FilterHandle {
                     return Screen::AuditPending;
                 }
                 self.shared.metrics.drop_total.increment(1);
-                Screen::Drop
+                let context = self
+                    .shared
+                    .pool_lock()
+                    .get(&input.tx_hash)
+                    .and_then(|entry| entry.deny_context.clone());
+                Screen::DropWithContext(context)
             }
 
             // Approved → pre-package consistency check: re-simulate the quota from the
@@ -922,13 +1321,14 @@ impl FilterHandle {
                 // Uses the SAME configured budget as the first `screen_tx` so a transaction that
                 // passes first screening can never be dropped at consistency recompute for a
                 // divergent limit.
-                let consistent = match matching::try_evaluate(
+                // `recompute` is a fixed token describing why the recompute disagreed (logs only).
+                let (consistent, recompute) = match matching::try_evaluate(
                     &rule_snapshot,
                     input,
                     self.shared.config.max_event_bindings_per_tx,
                 ) {
                     Ok(MatchOutcome::Audit { actions, .. }) => {
-                        quota_hash::encode_and_hash(&actions) == stored_hash
+                        (quota_hash::encode_and_hash(&actions) == stored_hash, "quota_hash_changed")
                     }
                     Err(error) => {
                         // Determinism invariant: post-approval re-simulation runs against the SAME
@@ -950,16 +1350,21 @@ impl FilterHandle {
                             limit = limit,
                             "screening failed closed during consistency recompute"
                         );
-                        false
+                        (false, "matcher_error")
                     }
-                    _ => false,
+                    Ok(MatchOutcome::Allow) => (false, "audit_not_matched"),
+                    Ok(MatchOutcome::Deny | MatchOutcome::DenyWithContext { .. }) => {
+                        (false, "deny_rule_matched")
+                    }
                 };
                 let now = self.shared.clock.now_unix();
-                let status = self.shared.pool_lock().finish_consistency_check(
+                let (status, dropped_here) = self.finish_transition(
                     &input.tx_hash,
                     generation,
-                    consistent,
-                    now,
+                    BufferStatus::Approved,
+                    |pool| {
+                        pool.finish_consistency_check(&input.tx_hash, generation, consistent, now)
+                    },
                 );
                 self.shared.update_buffer_metric();
                 match status {
@@ -968,13 +1373,29 @@ impl FilterHandle {
                         Screen::AuditApproved
                     }
                     Some(BufferStatus::Dropped) => {
-                        // Reached on a genuine quota-consistency mismatch. A matcher-binding
-                        // overflow could also route here via `consistent = false`, but per the
-                        // determinism invariant above that cannot newly fire at recompute, so the
-                        // terminal state stays `Screen::Drop` (design §5.7 — not unified to Deny).
-                        self.shared.metrics.consistency_mismatch_total.increment(1);
+                        // A quota-consistency mismatch is an internal fail-close, not a filter
+                        // deny: it is alerted and counted, never recorded in the DenyBuffer. A
+                        // lifecycle a concurrent query already dropped is not a mismatch.
+                        if dropped_here {
+                            self.shared.metrics.consistency_mismatch_total.increment(1);
+                            tracing::warn!(
+                                target: "rcs_filter",
+                                alert = "XL_RCS_ALERT",
+                                stage = "consistency_check",
+                                reason = "quota_consistency_mismatch",
+                                outcome = "excluded_from_block",
+                                recompute,
+                                tx_hash = %input.tx_hash,
+                                origin = %input.origin,
+                                nonce = input.nonce,
+                                value = %input.value,
+                                block_height = input.block_height,
+                                rules_content_version = rule_snapshot.content_version,
+                                "XL_RCS_ALERT approved transaction failed the quota consistency check"
+                            );
+                        }
                         self.shared.metrics.drop_total.increment(1);
-                        Screen::Drop
+                        Screen::DropWithContext(None)
                     }
                     // A concurrent query resolution takes precedence over the stale consistency
                     // result. Other non-terminal states remain pending.
@@ -1033,6 +1454,11 @@ impl FilterHandle {
         let metrics = RcsFilterMetrics::default();
         metrics.rules_ready.set(1.0);
         metrics.rules_content_version.set(rules.content_version as f64);
+        metrics.deny_report_enabled.set(if config.deny_reporting_active() { 1.0 } else { 0.0 });
+        let deny_buffer = Arc::new(Mutex::new(DenyBuffer::new(
+            config.deny_buffer_max_records,
+            config.deny_buffer_max_bytes,
+        )));
         let shared = Shared {
             config,
             rules: Arc::new(RwLock::new(Arc::new(rules))),
@@ -1041,6 +1467,8 @@ impl FilterHandle {
             ready: Arc::new(AtomicBool::new(true)),
             terminal_events,
             metrics,
+            deny_buffer,
+            deny_notify: Arc::new(tokio::sync::Notify::new()),
         };
         Self { shared, workers: Vec::new() }
     }
@@ -1109,6 +1537,125 @@ mod tests {
         load_rules(1, 1, vec![raw])
     }
 
+    fn callstack_rule() -> RuleSet {
+        let raw: RawRule = serde_json::from_value(serde_json::json!({
+            "id": "callstack-rule",
+            "event_abis": {},
+            "callstack": { "direct_delegatecalls": {
+                "entry": format!("{:#x}", Address::repeat_byte(0xAA))
+            } },
+            "condition": true,
+            "action": "deny"
+        }))
+        .unwrap();
+        load_rules(1, 1, vec![raw])
+    }
+
+    #[test]
+    fn match_error_denials_keep_rule_id_and_reason_in_reporter_buffer() {
+        use crate::callstack::{ObservationUnavailable, SnapshotStamp};
+
+        fn buffered_record(observations: Observations<'_>) -> DenyRecord {
+            let rules = Arc::new(callstack_rule());
+            let handle = FilterHandle::for_test(
+                FilterConfig { enabled: true, ..FilterConfig::default() },
+                (*rules).clone(),
+                Arc::new(TestClock::new(1)),
+            );
+            let input = ScreenInput {
+                tx_hash: B256::repeat_byte(0x11),
+                origin: Address::repeat_byte(0x22),
+                tx_to: None,
+                nonce: 3,
+                value: U256::ZERO,
+                block_height: 9,
+                logs: &[],
+                observations,
+            };
+            let Screen::DenyWithContext(context) = handle.screen_tx_with_snapshot(&input, &rules)
+            else {
+                panic!("match error must fail closed with context")
+            };
+            handle.record_deny(
+                DenyTransaction {
+                    chain_id: 196,
+                    block_height: input.block_height,
+                    tx_hash: input.tx_hash,
+                    from: input.origin,
+                    to: input.tx_to,
+                    nonce: input.nonce,
+                    value: input.value,
+                },
+                context,
+                &[],
+            );
+            handle.shared.deny_buffer.lock().unwrap().next_batch(1, usize::MAX).unwrap().remove(0)
+        }
+
+        let unavailable = buffered_record(Observations::Unavailable {
+            reason: ObservationUnavailable::NotCaptured,
+        });
+        assert_eq!(unavailable.deny_type.as_deref(), Some("other"));
+        assert_eq!(unavailable.matched_rule_ids.as_deref(), Some(&["callstack-rule".into()][..]));
+        assert_eq!(unavailable.reason_code.as_deref(), Some("observations_unavailable"));
+
+        let items = [];
+        let mismatch = buffered_record(Observations::available(
+            SnapshotStamp { protocol_version: 0, content_version: 0, selector_digest: B256::ZERO },
+            &items,
+        ));
+        assert_eq!(mismatch.deny_type.as_deref(), Some("other"));
+        assert_eq!(mismatch.matched_rule_ids.as_deref(), Some(&["callstack-rule".into()][..]));
+        assert_eq!(mismatch.reason_code.as_deref(), Some("observation_snapshot_mismatch"));
+    }
+
+    #[test]
+    fn deny_record_raw_tx_is_hex_up_to_cap_and_omitted_above_it() {
+        let cap = 4;
+        // (raw bytes, expected raw_tx): at the cap the bytes are kept as 0x-hex; above it the
+        // content is omitted while `raw_tx_size` still reports the real length.
+        let cases: [(&[u8], Option<&str>); 3] = [
+            (&[0x02, 0xab], Some("0x02ab")),
+            (&[0x02, 0xab, 0xcd, 0xef], Some("0x02abcdef")),
+            (&[0x02, 0xab, 0xcd, 0xef, 0x01], None),
+        ];
+        for (raw, expected) in cases {
+            let handle = FilterHandle::for_test(
+                FilterConfig {
+                    enabled: true,
+                    deny_record_max_raw_tx_bytes: cap,
+                    ..FilterConfig::default()
+                },
+                RuleSet::default(),
+                Arc::new(TestClock::new(1)),
+            );
+            handle.record_deny(
+                DenyTransaction {
+                    chain_id: 196,
+                    block_height: 9,
+                    tx_hash: B256::repeat_byte(0xab),
+                    from: Address::repeat_byte(0x22),
+                    to: Some(Address::repeat_byte(0x33)),
+                    nonce: 3,
+                    value: U256::from(7),
+                },
+                DenyContext {
+                    tx_type: "normal".into(),
+                    deny_type: "deny_by_rule".into(),
+                    matched_rule_ids: vec!["rule-a".into()],
+                    rules_content_version: 5,
+                    reason_code: "filter_rule_matched".into(),
+                    reason: "matched rule rule-a".into(),
+                },
+                raw,
+            );
+            let records = handle.deny_report_buffered_records();
+            assert_eq!(records.len(), 1, "{} raw bytes", raw.len());
+            assert_eq!(records[0].raw_tx.as_deref(), expected, "{} raw bytes", raw.len());
+            assert_eq!(records[0].raw_tx_size, Some(raw.len()));
+        }
+    }
+
     #[test]
     fn screen_tx_uses_configured_event_binding_limit() {
         let logs: Vec<Log> = (0..3)
@@ -1144,30 +1691,27 @@ mod tests {
         assert_eq!(generous.screen_tx(&input), Screen::Allow);
     }
 
-    #[test]
-    fn first_screen_matcher_overflow_emits_error_bounded_fields() {
-        use std::io::Write;
-        use std::sync::Mutex;
-
-        // Minimal in-memory writer so the test can inspect the emitted diagnostics.
-        #[derive(Clone)]
-        struct BufWriter(Arc<Mutex<Vec<u8>>>);
-        impl Write for BufWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+    /// Minimal in-memory writer so tests can inspect the emitted diagnostics.
+    #[derive(Clone)]
+    struct BufWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for BufWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
         }
-        impl tracing_subscriber::fmt::MakeWriter<'_> for BufWriter {
-            type Writer = BufWriter;
-            fn make_writer(&self) -> BufWriter {
-                self.clone()
-            }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
+    }
+    impl tracing_subscriber::fmt::MakeWriter<'_> for BufWriter {
+        type Writer = BufWriter;
+        fn make_writer(&self) -> BufWriter {
+            self.clone()
+        }
+    }
 
+    /// Runs `f` with a thread-local subscriber and returns its result plus the captured log text.
+    fn capture_logs<R>(f: impl FnOnce() -> R) -> (R, String) {
         let buf = BufWriter(Arc::new(Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::TRACE)
@@ -1175,7 +1719,13 @@ mod tests {
             .with_target(true)
             .with_writer(buf.clone())
             .finish();
+        let result = tracing::subscriber::with_default(subscriber, f);
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        (result, out)
+    }
 
+    #[test]
+    fn first_screen_matcher_overflow_emits_error_bounded_fields() {
         // 3 zero-topic logs × two anonymous events = 9 complete bindings, over the tight budget of 2.
         let logs: Vec<Log> = (0..3)
             .map(|_| Log {
@@ -1199,10 +1749,13 @@ mod tests {
             Arc::new(TestClock::new(1)),
         );
 
-        let decision = tracing::subscriber::with_default(subscriber, || handle.screen_tx(&input));
-        assert_eq!(decision, Screen::Deny);
+        let (decision, out) = capture_logs(|| handle.screen_tx(&input));
+        let Screen::DenyWithContext(context) = decision else { panic!("expected contextual deny") };
+        assert_eq!(context.deny_type, "other");
+        assert_eq!(context.reason_code, "matching_budget_exceeded");
+        assert_eq!(context.rules_content_version, 1);
+        assert_eq!(context.matched_rule_ids, vec!["binding-budget"]);
 
-        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(out.contains("ERROR"), "expected error-level diagnostic, got: {out}");
         assert!(out.contains("rcs_filter"), "expected target, got: {out}");
         assert!(out.contains("observed_count"), "expected observed_count field, got: {out}");
@@ -1252,8 +1805,59 @@ mod tests {
             logs: &logs,
             observations: Observations::NOT_CAPTURED,
         };
-        assert_eq!(h.screen_tx(&input), Screen::Deny);
+        let Screen::DenyWithContext(context) = h.screen_tx(&input) else {
+            panic!("expected contextual deny")
+        };
+        assert_eq!(context.deny_type, "deny_by_rule");
+        assert_eq!(context.matched_rule_ids, vec!["blk-compromised-contract"]);
+        assert_eq!(context.rules_content_version, 1);
+        assert_eq!(context.reason_code, "filter_rule_matched");
         assert!(h.buffer_status(&golden::tx_b()).is_none());
+    }
+
+    #[test]
+    fn audit_denied_context_is_created_once_with_saved_rule_evidence() {
+        let handle = handle_with_scenario_a();
+        let logs = vec![log_builder::erc20_transfer(
+            golden::token_x(),
+            golden::bridge_erc20(),
+            golden::recipient(),
+            golden::one_token(),
+        )];
+        let input = scenario_a_input(&logs);
+        assert_eq!(handle.screen_tx(&input), Screen::AuditPending);
+        let generation = handle.with_pool(|pool| pool.get(&input.tx_hash).unwrap().generation);
+        handle.with_pool(|pool| {
+            assert_eq!(
+                pool.apply_query_status_with_reason(
+                    &input.tx_hash,
+                    generation,
+                    "denied",
+                    Some("audit policy rejected"),
+                    &FilterConfig::default(),
+                    10,
+                ),
+                Some(crate::pool::QueryResolution::Denied)
+            );
+            assert_eq!(
+                pool.apply_query_status_with_reason(
+                    &input.tx_hash,
+                    generation,
+                    "denied",
+                    Some("duplicate"),
+                    &FilterConfig::default(),
+                    11,
+                ),
+                None
+            );
+        });
+        let PreScreen::DropWithContext(Some(context)) = handle.pre_screen(&input.tx_hash) else {
+            panic!("expected audit denial context")
+        };
+        assert_eq!(context.deny_type, "deny_by_audit");
+        assert_eq!(context.matched_rule_ids, vec!["risk-check-erc20-tokenx-bridge"]);
+        assert_eq!(context.rules_content_version, 1);
+        assert_eq!(context.reason, "audit policy rejected");
     }
 
     #[test]
@@ -1513,6 +2117,229 @@ mod tests {
         let changed = audit_input(golden::tx_a(), 1, 1_000_000, &changed_logs);
         assert_eq!(h.screen_tx(&changed), Screen::Drop);
         assert_eq!(h.buffer_status(&golden::tx_a()), Some(BufferStatus::Dropped));
+    }
+
+    /// A clock that runs a one-shot hook on its next read. The screening paths read the clock
+    /// right before committing a terminal check, so the hook deterministically models a
+    /// concurrent worker transition landing between the evaluation and the commit.
+    #[derive(Default)]
+    struct HookClock {
+        now: std::sync::atomic::AtomicU64,
+        hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+    impl std::fmt::Debug for HookClock {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("HookClock").finish_non_exhaustive()
+        }
+    }
+    impl Clock for HookClock {
+        fn now_unix(&self) -> u64 {
+            let hook = self.hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            self.now.load(Ordering::SeqCst)
+        }
+    }
+
+    fn enabled_reporting_config() -> FilterConfig {
+        FilterConfig { enabled: true, rcs_base_url: "http://rcs".into(), ..FilterConfig::default() }
+    }
+
+    /// An enabled handle (reporting on) whose scenario-a transaction reached `Approved`.
+    fn approved_handle(clock: Arc<HookClock>) -> FilterHandle {
+        clock.now.store(1_751_000_000, Ordering::SeqCst);
+        let rules = load_rules(1, 4, vec![serde_json::from_str(golden::RULE_SCENARIO_A).unwrap()]);
+        let h = FilterHandle::for_test(enabled_reporting_config(), rules, clock);
+        let logs = vec![transfer_log(golden::ONE_TOKEN)];
+        assert_eq!(
+            h.screen_tx(&audit_input(golden::tx_a(), 1, 1_000_000, &logs)),
+            Screen::AuditPending
+        );
+        h.with_pool(|p| {
+            p.apply_submit_response_current(&[format!("{:#x}", golden::tx_a())], 1_751_000_000);
+            p.apply_query_status_current(&golden::tx_a(), "approved", 1_751_000_000);
+        });
+        h
+    }
+
+    /// §4.5: a quota consistency mismatch is an internal fail-close. It is alerted with bounded
+    /// fields and excluded from the block, but never becomes a filter_deny record.
+    #[test]
+    fn approved_quota_mismatch_only_alerts_and_creates_no_deny_record() {
+        let clock = Arc::new(HookClock::default());
+        let h = approved_handle(clock);
+        let changed_logs = vec![transfer_log(golden::TWO_TOKENS)];
+        let changed = ScreenInput {
+            value: U256::from(77),
+            ..audit_input(golden::tx_a(), 1, 1_000_000, &changed_logs)
+        };
+
+        let (decision, out) = capture_logs(|| h.screen_tx(&changed));
+
+        assert!(matches!(decision, Screen::DropWithContext(None)), "{decision:?}");
+        assert_eq!(h.buffer_status(&golden::tx_a()), Some(BufferStatus::Dropped));
+        assert!(matches!(h.pre_screen(&golden::tx_a()), PreScreen::DropWithContext(None)));
+        assert_eq!(h.deny_report_buffered_len(), 0, "no DenyBuffer record for a quota mismatch");
+        for field in [
+            "XL_RCS_ALERT",
+            "stage=\"consistency_check\"",
+            "reason=\"quota_consistency_mismatch\"",
+            "outcome=\"excluded_from_block\"",
+            "recompute=\"quota_hash_changed\"",
+            &format!("tx_hash={}", golden::tx_a()),
+            &format!("origin={}", golden::origin()),
+            "nonce=1",
+            "value=77",
+            "block_height=1000000",
+            "rules_content_version=4",
+        ] {
+            assert!(out.contains(field), "missing `{field}` in: {out}");
+        }
+        assert!(!out.contains("raw_tx") && !out.contains("event_abis"), "no raw tx/rule content");
+        assert_eq!(out.matches("quota_consistency_mismatch").count(), 1, "logged exactly once");
+    }
+
+    /// §4.5: when a concurrent query already dropped the lifecycle, the stale consistency result
+    /// is not reported as a quota mismatch.
+    #[test]
+    fn concurrent_query_drop_is_not_reported_as_quota_mismatch() {
+        let clock = Arc::new(HookClock::default());
+        let h = approved_handle(clock.clone());
+        let pool = Arc::clone(&h.shared.pool);
+        *clock.hook.lock().unwrap() = Some(Box::new(move || {
+            let mut pool = pool.lock().unwrap();
+            pool.apply_query_status_current(&golden::tx_a(), "outdated", 1_751_000_001);
+        }));
+        let changed_logs = vec![transfer_log(golden::TWO_TOKENS)];
+
+        let (decision, out) =
+            capture_logs(|| h.screen_tx(&audit_input(golden::tx_a(), 1, 1_000_000, &changed_logs)));
+
+        assert_eq!(decision, Screen::Drop);
+        assert!(clock.hook.lock().unwrap().is_none(), "the concurrent transition was injected");
+        assert!(!out.contains("quota_consistency_mismatch"), "not a mismatch: {out}");
+        assert_eq!(h.deny_report_buffered_len(), 0);
+    }
+
+    /// Audit rule (scenario a) plus a deny rule for transfers to `0x0909..`, at `version`.
+    fn audit_and_deny_to_rules(version: u64) -> RuleSet {
+        let deny: RawRule = serde_json::from_value(serde_json::json!({
+            "id": "deny-transfer-to-0909",
+            "event_abis": { "transfer": {
+                "type": "event", "name": "Transfer", "anonymous": false,
+                "inputs": [
+                    { "name": "from", "type": "address", "indexed": true },
+                    { "name": "to", "type": "address", "indexed": true },
+                    { "name": "value", "type": "uint256", "indexed": false }
+                ]
+            } },
+            "condition": { "==": [{ "var": "transfer.to" }, format!("{:#x}", Address::repeat_byte(9))] },
+            "action": "deny"
+        }))
+        .unwrap();
+        let rules = load_rules(
+            1,
+            version,
+            vec![serde_json::from_str(golden::RULE_SCENARIO_A).unwrap(), deny],
+        );
+        assert!(rules.rejected.is_empty(), "{:?}", rules.rejected);
+        rules
+    }
+
+    /// §4.4: only the call that tombstones a timed-out-allow lifecycle reports its local deny; a
+    /// concurrent re-check that dropped it first leaves this call with no context.
+    #[test]
+    fn timed_out_allow_deny_context_is_emitted_only_by_the_transitioning_call() {
+        for concurrent in [false, true] {
+            let clock = Arc::new(HookClock::default());
+            clock.now.store(1_751_000_000, Ordering::SeqCst);
+            let h = FilterHandle::for_test(
+                enabled_reporting_config(),
+                audit_and_deny_to_rules(6),
+                clock.clone(),
+            );
+            let logs = vec![transfer_log(golden::ONE_TOKEN)];
+            assert_eq!(
+                h.screen_tx(&audit_input(golden::tx_a(), 1, 1_000_000, &logs)),
+                Screen::AuditPending
+            );
+            h.with_pool(|p| {
+                assert_eq!(p.check_timeouts(&FilterConfig::default(), 1_751_000_091).len(), 1)
+            });
+            assert_eq!(h.buffer_status(&golden::tx_a()), Some(BufferStatus::TimedOutAllow));
+            if concurrent {
+                let pool = Arc::clone(&h.shared.pool);
+                *clock.hook.lock().unwrap() = Some(Box::new(move || {
+                    let mut pool = pool.lock().unwrap();
+                    let generation = pool.get(&golden::tx_a()).unwrap().generation;
+                    pool.finish_timed_out_allow_recheck(&golden::tx_a(), generation, false, 1);
+                }));
+            }
+            let denied = vec![log_builder::erc20_transfer(
+                golden::token_x(),
+                golden::bridge_erc20(),
+                Address::repeat_byte(9),
+                golden::one_token(),
+            )];
+
+            let decision = h.screen_tx(&audit_input(golden::tx_a(), 1, 1_000_000, &denied));
+
+            assert_eq!(h.buffer_status(&golden::tx_a()), Some(BufferStatus::Dropped));
+            match (concurrent, decision) {
+                (false, Screen::DropWithContext(Some(context))) => {
+                    assert_eq!(context.matched_rule_ids, vec!["deny-transfer-to-0909"]);
+                    assert_eq!(context.rules_content_version, 6);
+                    assert_eq!(context.deny_type, "deny_by_rule");
+                }
+                (true, Screen::DropWithContext(None)) => {}
+                (concurrent, other) => panic!("concurrent={concurrent}: unexpected {other:?}"),
+            }
+        }
+    }
+
+    /// §4.6: with the independent switch off, recording is a no-op (no queue writes) and the
+    /// local screening decision is unchanged.
+    #[test]
+    fn deny_report_switch_off_disables_recording_but_not_screening() {
+        let rules = load_rules(1, 2, vec![serde_json::from_str(golden::RULE_SCENARIO_B).unwrap()]);
+        let off = FilterConfig { deny_report_enabled: false, ..enabled_reporting_config() };
+        let h = FilterHandle::for_test(off, rules, Arc::new(TestClock::new(1)));
+        assert!(!h.deny_reporting_active());
+        let logs = vec![log_builder::erc20_transfer(
+            golden::token_x(),
+            golden::blacklisted_from(),
+            golden::recipient(),
+            golden::one_token(),
+        )];
+        let input = ScreenInput {
+            tx_hash: golden::tx_b(),
+            origin: golden::origin_b(),
+            tx_to: None,
+            nonce: 0,
+            value: U256::ZERO,
+            block_height: 1,
+            logs: &logs,
+            observations: Observations::NOT_CAPTURED,
+        };
+        let Screen::DenyWithContext(context) = h.screen_tx(&input) else {
+            panic!("the local deny decision must not depend on the report switch")
+        };
+        h.record_deny(
+            DenyTransaction {
+                chain_id: 196,
+                block_height: 1,
+                tx_hash: input.tx_hash,
+                from: input.origin,
+                to: None,
+                nonce: 0,
+                value: U256::ZERO,
+            },
+            context,
+            &[1, 2],
+        );
+        h.record_force_tx_interception(196, 1, B256::ZERO, B256::ZERO, B256::with_last_byte(1));
+        assert_eq!(h.deny_report_buffered_len(), 0, "switch=false must not write the queue");
     }
 
     #[test]

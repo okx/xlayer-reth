@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::client::{
-    QueryParams, QueryResponse, QueryTx, RcsClient, RulesResponse, SubmitRequest, SubmitResponse,
-    VersionResponse,
+    DenyBatchRequest, DenyBatchResponse, MalformedDenyRecord, QueryParams, QueryResponse, QueryTx,
+    RcsClient, RulesResponse, SubmitRequest, SubmitResponse, VersionResponse,
 };
 use crate::error::{FilterError, Result};
 
@@ -33,6 +33,14 @@ struct MockState {
     calls: Vec<String>,
     /// Every `submit` request body received in order, for exact-payload assertions.
     submitted: Vec<SubmitRequest>,
+    denied: Vec<DenyBatchRequest>,
+    deny_attempts: Vec<DenyBatchRequest>,
+    deny_response: Option<DenyBatchResponse>,
+    deny_failures_remaining: usize,
+    /// Scripted deny-batch failures, returned in order before any ACK.
+    deny_scripted_errors: std::collections::VecDeque<FilterError>,
+    /// tokio-clock instant of every deny-batch attempt (virtual under a paused runtime).
+    deny_attempt_instants: Vec<tokio::time::Instant>,
     queried_modes: Vec<String>,
     failed_query_statuses: HashSet<String>,
     failed_submit_heights: HashSet<u64>,
@@ -165,6 +173,52 @@ impl MockRcsClient {
         self.lock().submitted.last().cloned()
     }
 
+    /// Scripts the next and subsequent deny-batch ACKs.
+    pub fn set_deny_response(
+        &self,
+        accepted: &[&str],
+        duplicates: &[&str],
+        malformed: &[(&str, &str)],
+    ) {
+        self.lock().deny_response = Some(DenyBatchResponse {
+            accepted: accepted.iter().map(|id| (*id).to_owned()).collect(),
+            duplicates: duplicates.iter().map(|id| (*id).to_owned()).collect(),
+            rejected_malformed: malformed
+                .iter()
+                .map(|(id, reason)| MalformedDenyRecord {
+                    record_id: (*id).to_owned(),
+                    reason: (*reason).to_owned(),
+                })
+                .collect(),
+        });
+    }
+
+    /// Fails the next `count` deny-batch requests to exercise retry behavior.
+    pub fn fail_next_deny_submits(&self, count: usize) {
+        self.lock().deny_failures_remaining = count;
+    }
+
+    /// Scripts the next deny-batch attempts to fail with `errors`, in order (e.g. an HTTP status
+    /// as `FilterError::UnexpectedStatus`, or a 202 decode failure as `FilterError::Decode`).
+    pub fn script_deny_failures(&self, errors: impl IntoIterator<Item = FilterError>) {
+        self.lock().deny_scripted_errors.extend(errors);
+    }
+
+    /// When each deny-batch attempt happened, in order.
+    pub fn deny_attempt_instants(&self) -> Vec<tokio::time::Instant> {
+        self.lock().deny_attempt_instants.clone()
+    }
+
+    /// Every unified deny/interception request received by this mock.
+    pub fn submitted_deny_batches(&self) -> Vec<DenyBatchRequest> {
+        self.lock().denied.clone()
+    }
+
+    /// Every deny-batch attempt, including transport failures, in order.
+    pub fn deny_batch_attempts(&self) -> Vec<DenyBatchRequest> {
+        self.lock().deny_attempts.clone()
+    }
+
     fn record(&self, endpoint: &str) {
         self.lock().calls.push(endpoint.to_string());
     }
@@ -246,6 +300,32 @@ impl RcsClient for MockRcsClient {
                 .collect(),
         };
         Ok(QueryResponse { txs })
+    }
+
+    async fn submit_denies(&self, req: DenyBatchRequest) -> Result<DenyBatchResponse> {
+        self.record("submit_denies");
+        let mut s = self.lock();
+        if s.unavailable {
+            return Err(FilterError::Transport("mock unavailable".into()));
+        }
+        s.deny_attempts.push(req.clone());
+        s.deny_attempt_instants.push(tokio::time::Instant::now());
+        if let Some(error) = s.deny_scripted_errors.pop_front() {
+            return Err(error);
+        }
+        if s.deny_failures_remaining > 0 {
+            s.deny_failures_remaining -= 1;
+            return Err(FilterError::Transport("mock deny submit failure".into()));
+        }
+        s.denied.push(req.clone());
+        if let Some(response) = &s.deny_response {
+            return Ok(response.clone());
+        }
+        Ok(DenyBatchResponse {
+            accepted: req.records.iter().map(|record| record.record_id.clone()).collect(),
+            duplicates: Vec::new(),
+            rejected_malformed: Vec::new(),
+        })
     }
 }
 

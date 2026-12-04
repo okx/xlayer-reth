@@ -6,6 +6,7 @@ use core::{
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
 };
+pub use rcs_filter::FilterHandle as SharedRcsFilterHandle;
 use rcs_filter::{FilterConfig, FilterHandle, ReqwestRcsClient, SystemClock};
 use reth_optimism_payload_builder::config::{OpDAConfig, OpGasLimitConfig};
 use std::sync::Arc;
@@ -17,7 +18,7 @@ mod context;
 mod generator;
 mod handler;
 mod handler_ctx;
-mod rcs_capture;
+mod rcs;
 mod service;
 #[cfg(feature = "test-utils")]
 pub mod test_seams;
@@ -246,7 +247,7 @@ impl TryFrom<BuilderArgs> for BuilderConfig {
 }
 
 /// Builds the RCS Filter handle from CLI args. A disabled filter is a full bypass.
-fn build_rcs_filter_handle(
+pub fn build_rcs_filter_handle(
     args: &crate::args::RcsFilterArgs,
 ) -> eyre::Result<Option<Arc<FilterHandle>>> {
     let Some(config) = build_rcs_filter_config(args)? else { return Ok(None) };
@@ -288,6 +289,13 @@ fn build_rcs_filter_config(
         retry_initial_backoff: Duration::from_millis(args.retry_initial_backoff_ms),
         retry_max_backoff: Duration::from_millis(args.retry_max_backoff_ms),
         batch_window: Duration::from_millis(args.batch_window_ms),
+        deny_report_enabled: args.deny_report_enabled,
+        deny_report_window: Duration::from_millis(args.deny_report_window_ms),
+        deny_report_max_records: args.deny_report_max_records,
+        deny_report_max_bytes: args.deny_report_max_bytes,
+        deny_buffer_max_records: args.deny_buffer_max_records,
+        deny_buffer_max_bytes: args.deny_buffer_max_bytes,
+        deny_record_max_raw_tx_bytes: args.deny_record_max_raw_tx_bytes,
         submit_max_concurrency: args.submit_max_concurrency,
         submitted_confirmation_timeout: Duration::from_secs(
             args.submitted_confirmation_timeout_seconds,
@@ -345,6 +353,23 @@ mod rcs_filter_config_tests {
         overridden.submit_max_concurrency = 4;
         let config = build_rcs_filter_config(&overridden).unwrap().unwrap();
         assert_eq!(config.submit_max_concurrency, 4);
+    }
+
+    #[test]
+    fn deny_report_switch_is_mapped_and_gates_deny_limit_validation() {
+        let default = build_rcs_filter_config(&enabled_args()).unwrap().unwrap();
+        assert!(default.deny_report_enabled, "the switch defaults on");
+
+        let mut off = enabled_args();
+        off.deny_report_enabled = false;
+        off.deny_report_max_records = 0;
+        let config = build_rcs_filter_config(&off).unwrap().unwrap();
+        assert!(!config.deny_report_enabled);
+        assert!(!config.deny_reporting_active());
+
+        let mut invalid = enabled_args();
+        invalid.deny_report_max_records = 0;
+        assert!(build_rcs_filter_config(&invalid).is_err(), "an active reporter validates limits");
     }
 
     #[test]

@@ -18,7 +18,7 @@ use reth_node_api::PayloadBuilderError;
 use reth_revm::State;
 use reth_transaction_pool::TransactionPool;
 
-use super::context::{LAST_CANDIDATE_OBSERVATIONS, LAST_SCREEN_DECISION};
+use super::rcs::{LAST_CANDIDATE_OBSERVATIONS, LAST_SCREEN_DECISION};
 use super::FlashblocksBuilderCtx;
 use crate::traits::PayloadTxsBounds;
 
@@ -93,9 +93,9 @@ pub fn clear_last_candidate_observations() {
 
 /// The last screening decision the candidate loop took on this thread.
 pub fn last_screen_decision() -> Option<Screen> {
-    LAST_SCREEN_DECISION.with(|d| d.get())
+    LAST_SCREEN_DECISION.with(|d| d.borrow().clone())
 }
 
 pub fn clear_last_screen_decision() {
-    LAST_SCREEN_DECISION.with(|d| d.set(None));
+    LAST_SCREEN_DECISION.with(|d| *d.borrow_mut() = None);
 }

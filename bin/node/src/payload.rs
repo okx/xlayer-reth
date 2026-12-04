@@ -7,7 +7,7 @@ use reth_optimism_payload_builder::config::{OpDAConfig, OpGasLimitConfig};
 use xlayer_bridge_intercept::BridgeInterceptConfig;
 use xlayer_builder::{
     args::BuilderArgs,
-    flashblocks::{BuilderConfig, FlashblocksServiceBuilder},
+    flashblocks::{BuilderConfig, FlashblocksServiceBuilder, SharedRcsFilterHandle},
     traits::{NodeBounds, PoolBounds},
 };
 
@@ -23,19 +23,26 @@ enum XLayerPayloadServiceBuilderInner {
 /// or the default [`BasicPayloadServiceBuilder`].
 pub struct XLayerPayloadServiceBuilder {
     builder: XLayerPayloadServiceBuilderInner,
+    rcs_filter: Option<std::sync::Arc<SharedRcsFilterHandle>>,
 }
 
 impl XLayerPayloadServiceBuilder {
-    pub fn new(
-        xlayer_builder_args: BuilderArgs,
+    pub fn new_with_rcs_filter(
+        mut xlayer_builder_args: BuilderArgs,
         compute_pending_block: bool,
+        rcs_filter: Option<std::sync::Arc<SharedRcsFilterHandle>>,
     ) -> eyre::Result<Self> {
-        Self::with_config(
+        // The node owns this handle to subscribe independently to canonical engine events.
+        // Avoid constructing a second filter handle from the same CLI args.
+        xlayer_builder_args.rcs_filter.enabled = false;
+        let mut result = Self::with_config(
             xlayer_builder_args,
             compute_pending_block,
             OpDAConfig::default(),
             OpGasLimitConfig::default(),
-        )
+        )?;
+        result.rcs_filter = rcs_filter;
+        Ok(result)
     }
 
     pub fn with_config(
@@ -62,7 +69,7 @@ impl XLayerPayloadServiceBuilder {
             ))
         };
 
-        Ok(Self { builder })
+        Ok(Self { builder, rcs_filter: None })
     }
 
     /// Apply bridge intercept config to the flashblocks builder.
@@ -87,7 +94,10 @@ where
     ) -> eyre::Result<reth_payload_builder::PayloadBuilderHandle<<Node::Types as NodeTypes>::Payload>>
     {
         match self.builder {
-            XLayerPayloadServiceBuilderInner::Flashblocks(flashblocks_builder) => {
+            XLayerPayloadServiceBuilderInner::Flashblocks(mut flashblocks_builder) => {
+                if let Some(filter) = self.rcs_filter {
+                    flashblocks_builder.config.rcs_filter = Some(filter);
+                }
                 // Use FlashblocksServiceBuilder
                 flashblocks_builder.spawn_payload_builder_service(ctx, pool, evm_config).await
             }

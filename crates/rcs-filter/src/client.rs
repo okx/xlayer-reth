@@ -72,6 +72,71 @@ pub struct SubmitResponse {
     pub rejected_malformed: Vec<String>,
 }
 
+/// A normal transaction rejected by the local filter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DenyRecord {
+    pub record_id: String,
+    pub record_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deny_type: Option<String>,
+    pub chain_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_height: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<String>,
+    pub source_hash: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nonce: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    pub raw_tx: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_tx_size: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules_content_version: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_rule_ids: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filter_instance_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub detected_at: String,
+    pub attributes: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DenyBatchRequest {
+    pub protocol_version: u32,
+    pub producer_id: String,
+    pub batch_id: String,
+    pub produced_at: String,
+    pub records: Vec<DenyRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MalformedDenyRecord {
+    pub record_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DenyBatchResponse {
+    #[serde(default)]
+    pub accepted: Vec<String>,
+    #[serde(default)]
+    pub duplicates: Vec<String>,
+    #[serde(default)]
+    pub rejected_malformed: Vec<MalformedDenyRecord>,
+}
+
 /// `GET /permission-requests/query` mutually-exclusive query modes.
 #[derive(Debug, Clone)]
 pub enum QueryParams {
@@ -112,6 +177,10 @@ pub trait RcsClient: Send + Sync + std::fmt::Debug {
     async fn submit(&self, req: SubmitRequest) -> Result<SubmitResponse>;
     /// `GET /permission-requests/query` — adjudication poll.
     async fn query(&self, q: QueryParams) -> Result<QueryResponse>;
+    /// `POST /deny-records/batch-submit` — optional for legacy test clients.
+    async fn submit_denies(&self, _req: DenyBatchRequest) -> Result<DenyBatchResponse> {
+        Err(FilterError::Transport("deny reporting is unsupported by this client".into()))
+    }
 }
 
 /// Production `reqwest`-backed RCS client.
@@ -182,6 +251,17 @@ impl RcsClient for ReqwestRcsClient {
         };
         let resp = req.send().await.map_err(transport_error)?;
         decode_json(resp, reqwest::StatusCode::OK).await
+    }
+
+    async fn submit_denies(&self, req: DenyBatchRequest) -> Result<DenyBatchResponse> {
+        let resp = self
+            .http
+            .post(self.url("/deny-records/batch-submit"))
+            .json(&req)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        decode_json(resp, reqwest::StatusCode::ACCEPTED).await
     }
 }
 

@@ -23,7 +23,9 @@ pub mod capture;
 pub mod client;
 pub mod clock;
 pub mod config;
+pub mod deny;
 pub mod error;
+pub mod force_tx_observer;
 pub mod handle;
 pub mod matching;
 mod metrics;
@@ -43,15 +45,16 @@ pub use callstack::{
     CallObservation, CallObservationKind, ObservationUnavailable, Observations, SnapshotStamp,
 };
 pub use client::{
-    ActionItem, QueryParams, QueryResponse, QueryTx, RcsClient, ReqwestRcsClient, RulesResponse,
-    SubmitRequest, SubmitResponse, SubmitTx, VersionResponse,
+    ActionItem, DenyBatchRequest, DenyBatchResponse, DenyRecord, MalformedDenyRecord, QueryParams,
+    QueryResponse, QueryTx, RcsClient, ReqwestRcsClient, RulesResponse, SubmitRequest,
+    SubmitResponse, SubmitTx, VersionResponse,
 };
 pub use clock::{Clock, SystemClock};
 pub use config::{FilterConfig, SUPPORTED_PROTOCOL_VERSIONS};
 pub use error::{FilterError, Result};
 pub use handle::{
-    FilterHandle, LocalDenyReason, PreScreen, Screen, ScreenInput, ScreenTx, TerminalEvent,
-    TerminalReason,
+    DenyContext, DenyTransaction, FilterHandle, LocalDenyReason, PreScreen, Screen, ScreenInput,
+    ScreenTx, TerminalEvent, TerminalReason,
 };
 pub use pool::{BufferPool, BufferStatus};
 pub use rules::{Action, CompiledRule, RejectedRule, RuleSet, TimeoutAction};

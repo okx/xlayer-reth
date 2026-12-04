@@ -2,6 +2,10 @@ package rcs_filter
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -39,18 +43,27 @@ func newXLayerRCS(gt *testing.T) (devtest.T, *presets.XLayer, *MockRCS) {
 	t.Require().NoError(cfg.RequireExecutionBinary(),
 		"RUST_BINARY_PATH_OP_RETH must point to a system-installed XLayer reth binary")
 
-	mock := StartMockRCS(t)
-	opts := []presets.Option{
-		presets.WithLocalContractSourcesAt(cfg.ForgeArtifactsDir()),
-		// Enable the RCS filter and point it at the mock. Uses the same node-flag path as the
-		// gasless/rpc suites, so deps/optimism is untouched. `--rcs-filter.enabled` is a boolean
-		// flag, so it is passed as a bare switch.
-		presets.WithOpRethOption(sysgo.OpRethWithExtraArgs(
-			"--rcs-filter.enabled",
-			"--rcs-filter.rcs-base-url="+mock.URL(),
-		)),
+	// XLAYER_RCS_E2E_MAIN_URL optionally forwards deny batches to Main RCS while this test keeps
+	// serving its deterministic local rule fixture. XLAYER_RCS_E2E_OUTPUT_DIR receives the tracked
+	// deny transaction artifact for the e2e-v2 A/B database check.
+	mock := StartMockRCSWithMainURL(t, os.Getenv("XLAYER_RCS_E2E_MAIN_URL"))
+	return t, newXLayerWithRCSURL(t, cfg.ForgeArtifactsDir(), mock.URL()), mock
+}
+
+func newXLayerWithRCSURL(t devtest.T, forgeArtifactsDir, rcsURL string) *presets.XLayer {
+	return newXLayerWithRCSURLAndArgs(t, forgeArtifactsDir, rcsURL)
+}
+
+func newXLayerWithRCSURLAndArgs(t devtest.T, forgeArtifactsDir, rcsURL string, extraArgs ...string) *presets.XLayer {
+	args := []string{
+		"--rcs-filter.enabled",
+		"--rcs-filter.rcs-base-url=" + rcsURL,
 	}
-	return t, presets.NewXLayer(t, opts...), mock
+	args = append(args, extraArgs...)
+	return presets.NewXLayer(t,
+		presets.WithLocalContractSourcesAt(forgeArtifactsDir),
+		presets.WithOpRethOption(sysgo.OpRethWithExtraArgs(args...)),
+	)
 }
 
 // headBlock reads the current L2 head block number from the sequencer EL.
@@ -68,20 +81,35 @@ func headBlock(t devtest.T, sys *presets.XLayer) uint64 {
 // the test — the caller asserts the boolean — which is why the failing-on-timeout tests/common
 // helpers (SendTransfer / WaitForReceipt) are not reused here.
 func included(t devtest.T, sys *presets.XLayer, ptx *txplan.PlannedTx, timeout time.Duration) bool {
+	included, _, _ := includedWithEvidence(t, sys, ptx, timeout)
+	return included
+}
+
+func includedWithEvidence(
+	t devtest.T,
+	sys *presets.XLayer,
+	ptx *txplan.PlannedTx,
+	timeout time.Duration,
+) (bool, common.Hash, []byte) {
 	ctx, cancel := context.WithTimeout(t.Ctx(), timeout)
 	defer cancel()
 
 	if _, err := ptx.Submitted.Eval(ctx); err != nil {
 		// Rejected before entering the pool (the deny path for txpool-ingress screening).
 		t.Logger().Info("Probe submission failed", "err", err)
-		return false
+		return false, common.Hash{}, nil
 	}
 	signed, err := ptx.Signed.Eval(ctx)
 	if err != nil {
 		t.Logger().Info("Probe signing failed", "err", err)
-		return false
+		return false, common.Hash{}, nil
 	}
 	hash := signed.Hash()
+	rawTx, err := signed.MarshalBinary()
+	if err != nil {
+		t.Logger().Info("Probe encoding failed", "err", err)
+		return false, hash, nil
+	}
 
 	client := sys.L2EL.EthClient()
 	ticker := time.NewTicker(300 * time.Millisecond)
@@ -90,15 +118,65 @@ func included(t devtest.T, sys *presets.XLayer, ptx *txplan.PlannedTx, timeout t
 		receipt, err := client.TransactionReceipt(ctx, hash)
 		if err == nil && receipt != nil {
 			t.Logger().Info("Probe receipt", "tx", hash, "status", receipt.Status)
-			return receipt.Status == types.ReceiptStatusSuccessful
+			return receipt.Status == types.ReceiptStatusSuccessful, hash, rawTx
 		}
 		select {
 		case <-ctx.Done():
 			t.Logger().Info("Probe receipt wait ended", "tx", hash, "err", ctx.Err(), "receiptErr", err)
-			return false
+			return false, hash, rawTx
 		case <-ticker.C:
 		}
 	}
+}
+
+func transferIncludedWithEvidence(
+	t devtest.T,
+	sys *presets.XLayer,
+	sender *dsl.EOA,
+	to common.Address,
+	timeout time.Duration,
+) (bool, common.Hash, []byte) {
+	ptx := txplan.NewPlannedTx(sender.Plan(), txplan.WithTo(&to), txplan.WithValue(eth.OneGWei))
+	return includedWithEvidence(t, sys, ptx, timeout)
+}
+
+func findDenyRecord(batches []denyBatch, txHash common.Hash) (map[string]any, bool) {
+	for _, batch := range batches {
+		for _, raw := range batch.Records {
+			var record map[string]any
+			if json.Unmarshal(raw, &record) == nil && record["tx_hash"] == txHash.Hex() {
+				return record, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func writeDenyEvidence(t devtest.T, txHash common.Hash, rawTx []byte, record map[string]any) {
+	outputDir := os.Getenv("XLAYER_RCS_E2E_OUTPUT_DIR")
+	if outputDir == "" {
+		return
+	}
+	ruleIDs, ok := record["matched_rule_ids"].([]any)
+	t.Require().True(ok, "deny record must contain matched_rule_ids")
+	t.Require().NotEmpty(ruleIDs, "deny record must identify its matched rule")
+	ruleID, ok := ruleIDs[0].(string)
+	t.Require().True(ok, "matched rule id must be a string")
+	evidence := map[string]any{
+		"tx_hash":   txHash.Hex(),
+		"rule_id":   ruleID,
+		"record_id": record["record_id"],
+		"tx": map[string]string{
+			"raw_tx": "0x" + common.Bytes2Hex(rawTx),
+		},
+		"record": record,
+	}
+	encoded, err := json.MarshalIndent(evidence, "", "  ")
+	t.Require().NoError(err, "encode deny evidence")
+	t.Require().NoError(os.MkdirAll(outputDir, 0o700), "create E2E evidence directory")
+	file := filepath.Join(outputDir, "filter-deny-"+txHash.Hex()[2:]+".json")
+	t.Require().NoError(os.WriteFile(file, encoded, 0o600), "write deny evidence")
+	t.Logger().Info("Wrote filter deny E2E evidence", "path", file, "tx_hash", txHash, "rule_id", ruleID)
 }
 
 // transferIncluded submits a native-value transfer and returns whether it was included.
@@ -149,6 +227,7 @@ func activateAndConfirmInstalled(t devtest.T, sys *presets.XLayer, mock *MockRCS
 			common.HexToAddress("0x00000000000000000000000000000000000d1234"), denyReceiptTimeout),
 		"a normal transfer must be included while the rule set is empty",
 	)
+	t.Require().Empty(mock.DenyBatches(), "successful transactions must not create deny/interception records")
 
 	mock.ActivateEmergencyRules()
 	t.Require().Equal(uint64(2), mock.ContentVersion(), "mock must serve emergency content_version 2")
@@ -190,8 +269,9 @@ func TestEmergencyDenyAll(gt *testing.T) {
 	submitBefore, queryBefore := mock.SubmitCount(), mock.QueryCount()
 
 	// (a) native transfer to a normal target → denied (never included).
-	t.Require().False(transferIncluded(t, sys, native,
-		common.HexToAddress("0x00000000000000000000000000000000000d0001"), denyReceiptTimeout),
+	nativeIncluded, nativeTxHash, nativeRawTx := transferIncludedWithEvidence(t, sys, native,
+		common.HexToAddress("0x00000000000000000000000000000000000d0001"), denyReceiptTimeout)
+	t.Require().False(nativeIncluded,
 		"native transfer to a normal target must be denied")
 
 	// (b) no-log contract call to a normal target → denied.
@@ -230,10 +310,178 @@ func TestEmergencyDenyAll(gt *testing.T) {
 	t.Require().Equal(submitBefore, mock.SubmitCount(), "no RCS submit traffic during deny-only window")
 	t.Require().Equal(queryBefore, mock.QueryCount(), "no RCS query traffic during deny-only window")
 
+	// Real rule denials are delivered through the unified endpoint, separately from audit submit/query.
+	t.Require().Eventually(func() bool {
+		count := 0
+		for _, batch := range mock.DenyBatches() {
+			count += len(batch.Records)
+		}
+		return count >= 4
+	}, 10*time.Second, 100*time.Millisecond, "ordinary filter denials must be reported asynchronously")
+	for _, batch := range mock.DenyBatches() {
+		t.Require().Equal(1, batch.ProtocolVersion)
+		t.Require().NotEmpty(batch.BatchID)
+		for _, raw := range batch.Records {
+			var record map[string]any
+			t.Require().NoError(json.Unmarshal(raw, &record))
+			t.Require().Equal("filter_deny", record["record_type"])
+			t.Require().Equal("deny_by_rule", record["deny_type"])
+			t.Require().NotEmpty(record["matched_rule_ids"])
+			t.Require().NotEmpty(record["reason_code"])
+		}
+	}
+	t.Require().Eventually(func() bool {
+		_, ok := findDenyRecord(mock.DenyBatches(), nativeTxHash)
+		return ok
+	}, 10*time.Second, 100*time.Millisecond, "the tracked native deny must reach the batch endpoint")
+	nativeRecord, ok := findDenyRecord(mock.DenyBatches(), nativeTxHash)
+	t.Require().True(ok, "the tracked native deny record must be present")
+	t.Require().Equal("emergency-deny-all", nativeRecord["matched_rule_ids"].([]any)[0])
+	t.Require().NotEmpty(nativeRawTx, "tracked denied tx must retain its signed raw bytes")
+	writeDenyEvidence(t, nativeTxHash, nativeRawTx, nativeRecord)
+
 	// Recovery: revert to empty rules; normal transfers resume.
 	mock.RestoreEmptyRules()
 	t.Require().Eventually(func() bool {
 		to := common.HexToAddress("0x00000000000000000000000000000000000d9999")
 		return transferIncluded(t, sys, native, to, denyReceiptTimeout)
 	}, 60*time.Second, time.Second, "normal transfers must resume after rules are cleared")
+}
+
+// TestDenyReportPoisonBatchDoesNotBlockLaterDenials (owner spec §5.2.1): the first deny batch is
+// answered with HTTP 400. The reporter must isolate that poison batch instead of retrying it
+// forever, so a later tracked denial still reaches the unified endpoint.
+func TestDenyReportPoisonBatchDoesNotBlockLaterDenials(gt *testing.T) {
+	t := devtest.ParallelT(gt)
+	cfg := loadRcsTestConfig(t)
+	mock := StartMockRCS(t)
+	mock.ScriptDenyResponses(DenyResponseStep{Status: http.StatusBadRequest})
+	sys := newXLayerWithRCSURLAndArgs(t, cfg.ForgeArtifactsDir(), mock.URL(),
+		"--rcs-filter.rules-version-poll-interval-ms=100",
+		"--rcs-filter.deny-report-window-ms=100",
+	)
+	probe := sys.FunderL2.NewFundedEOA(eth.OneEther)
+	// Fund the later sender while the rule set is still empty: the emergency rule denies every
+	// native transfer, including the faucet's own funding transfer.
+	sender := sys.FunderL2.NewFundedEOA(eth.OneEther)
+	activateAndConfirmInstalled(t, sys, mock, probe)
+	t.Require().Eventually(func() bool {
+		attempts := mock.DenyAttempts()
+		return len(attempts) > 0 && attempts[0].Outcome == "status_400"
+	}, 20*time.Second, 100*time.Millisecond, "the first deny batch must receive the scripted 400")
+	poison := mock.DenyAttempts()[0]
+
+	txHash, _ := sendUntilDenied(t, sys, sender)
+	t.Require().Eventually(func() bool {
+		_, ok := findDenyRecord(mock.DenyBatches(), txHash)
+		return ok
+	}, 20*time.Second, 100*time.Millisecond, "a denial after the poison batch must still be reported")
+	for _, attempt := range mock.DenyAttempts()[1:] {
+		t.Require().NotEqual(poison.BatchID, attempt.BatchID, "the poison batch must never be resent")
+		for _, id := range attempt.Records {
+			t.Require().NotContains(poison.Records, id, "a poison record must not be retried")
+		}
+	}
+}
+
+// TestDenyReportPartialAckBacksOff (owner spec §5.2.2): with a one-record batch threshold, empty
+// ACKs must back off between requests instead of resending at the threshold, and the
+// unconfirmed record is delivered once RCS acknowledges it.
+func TestDenyReportPartialAckBacksOff(gt *testing.T) {
+	t := devtest.ParallelT(gt)
+	cfg := loadRcsTestConfig(t)
+	mock := StartMockRCS(t)
+	mock.ScriptDenyResponses(DenyResponseStep{EmptyAck: true}, DenyResponseStep{EmptyAck: true}, DenyResponseStep{EmptyAck: true})
+	sys := newXLayerWithRCSURLAndArgs(t, cfg.ForgeArtifactsDir(), mock.URL(),
+		"--rcs-filter.rules-version-poll-interval-ms=100",
+		"--rcs-filter.deny-report-max-records=1",
+		"--rcs-filter.retry-initial-backoff-ms=500",
+		"--rcs-filter.retry-max-backoff-ms=2000",
+	)
+	activateAndConfirmInstalled(t, sys, mock, sys.FunderL2.NewFundedEOA(eth.OneEther))
+	t.Require().Eventually(func() bool {
+		return len(mock.DenyAttempts()) >= 4
+	}, 30*time.Second, 100*time.Millisecond, "the reporter must retry after the scripted empty ACKs")
+	attempts := mock.DenyAttempts()
+	for i := 0; i < 3; i++ {
+		t.Require().Equal("empty_ack", attempts[i].Outcome)
+		// Equal jitter keeps every delay at or above half of the 500ms initial backoff.
+		t.Require().GreaterOrEqual(attempts[i+1].At.Sub(attempts[i].At), 250*time.Millisecond,
+			"request %d followed an empty ACK without backoff", i+1)
+	}
+	t.Require().Eventually(func() bool {
+		for _, batch := range mock.DenyBatches() {
+			for _, raw := range batch.Records {
+				var record map[string]any
+				if json.Unmarshal(raw, &record) == nil && record["record_id"] == attempts[0].Records[0] {
+					return true
+				}
+			}
+		}
+		return false
+	}, 20*time.Second, 100*time.Millisecond, "the record left unconfirmed by empty ACKs must be delivered later")
+}
+
+// TestDenyReportSwitchOffKeepsAuditPath (owner spec §5.2.3): with --rcs-filter.deny-report-enabled=false
+// the audit submit/query/settlement path still runs and drops an RCS-denied transaction, while
+// the unified deny endpoint receives zero requests.
+func TestDenyReportSwitchOffKeepsAuditPath(gt *testing.T) {
+	t := devtest.ParallelT(gt)
+	cfg := loadRcsTestConfig(t)
+	mock := StartMockRCS(t)
+	mock.SetAuditDecision("denied")
+	sys := newXLayerWithRCSURLAndArgs(t, cfg.ForgeArtifactsDir(), mock.URL(),
+		"--rcs-filter.rules-version-poll-interval-ms=100",
+		"--rcs-filter.deny-report-window-ms=100",
+		"--rcs-filter.deny-report-enabled=false",
+	)
+	deployer := sys.FunderL2.NewFundedEOA(eth.OneEther)
+	prober := sys.FunderL2.NewFundedEOA(eth.OneEther)
+	sender := sys.FunderL2.NewFundedEOA(eth.OneEther)
+	contract := deployWithdrawSubmittedEmitter(t, sys, deployer)
+	version := mock.ContentVersion() + 1
+	t.Require().NoError(mock.SetRulesBody(withdrawAuditRuleBody(version, "e2e-deny-report-off", contract)), "serve audit rule")
+	awaitRulesSnapshot(t, mock, version)
+	awaitAuditRuleActive(t, sys, mock, prober, contract, 30*time.Second)
+
+	submitBefore, queryBefore := mock.SubmitCount(), mock.QueryCount()
+	txHash := submitTrackedCall(t, sender, contract, 500_000)
+	assertNoCanonicalReceipts(t, sys, []common.Hash{txHash}, denyReceiptTimeout)
+	t.Require().True(mock.AuditSubmitted(txHash.Hex()), "the RCS-denied call must go through audit submit")
+	t.Require().Greater(mock.SubmitCount(), submitBefore, "audit submit must still run")
+	t.Require().Greater(mock.QueryCount(), queryBefore, "adjudication query must still run")
+	t.Require().Empty(mock.DenyAttempts(), "the deny endpoint must receive zero requests")
+	t.Require().Empty(mock.DenyBatches(), "no deny batch may be reported")
+}
+
+// awaitAuditRuleActive proves the sequencer builder screens calls to contract with the audit
+// rule. The mock serving the rules is not enough: the builder pins one rule snapshot per L2
+// block payload job, so a reload landing mid-block first applies to the next block and a call
+// sent in between is still built under the previous rules. Probe calls are sent until one
+// reaches the audit submit endpoint, which runs whether or not Deny reporting is enabled; a
+// probe that is included instead was built under the previous snapshot.
+func awaitAuditRuleActive(t devtest.T, sys *presets.XLayer, mock *MockRCS, prober *dsl.EOA, contract common.Address, timeout time.Duration) {
+	var probes []common.Hash
+	submitted := func() bool {
+		for _, hash := range probes {
+			if mock.AuditSubmitted(hash.Hex()) {
+				return true
+			}
+		}
+		return false
+	}
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); {
+		hash := submitTrackedCall(t, prober, contract, 500_000)
+		probes = append(probes, hash)
+		for waitUntil := time.Now().Add(3 * time.Second); time.Now().Before(waitUntil); time.Sleep(100 * time.Millisecond) {
+			if submitted() {
+				return
+			}
+			if receiptPresent(sys, hash) {
+				break
+			}
+		}
+	}
+	t.Require().Failf("audit rule never became active in the sequencer builder",
+		"no probe call reached audit submit within %s (probes: %d, submit requests: %d)", timeout, len(probes), mock.SubmitCount())
 }

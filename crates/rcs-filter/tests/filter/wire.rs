@@ -518,7 +518,7 @@ async fn every_rendered_callstack_condition_actually_fires_on_the_installed_snap
         // The vault deny rule also matches this observation and is stricter, so deny wins — which
         // is the correct merge, and is why the audit direction is driven with an implementation
         // the deny rule allows but this rule does not.
-        Ok(MatchOutcome::Deny) => {}
+        Ok(MatchOutcome::DenyWithContext { .. }) => {}
         other => panic!("expected the stricter deny to win, got {other:?}"),
     }
     // `0x2222..` is on the vault deny rule's allowlist but NOT on this audit rule's, so only the

@@ -22,6 +22,7 @@ xlayer-legacy-rpc.workspace = true
 xlayer-monitor.workspace = true
 xlayer-rpc.workspace = true
 xlayer-version.workspace = true
+rcs-filter = { workspace = true, features = ["reth-observer"] }
 xlayer-trace-monitor.workspace = true
 
 # reth
@@ -46,6 +47,9 @@ reth-chainspec.workspace = true
 reth-optimism-forks.workspace = true
 reth-optimism-txpool.workspace = true
 reth-transaction-pool.workspace = true
+reth-engine-primitives.workspace = true
+reth-tokio-util.workspace = true
+reth-tasks.workspace = true
 reth-cli-util.workspace = true
 reth-rpc-server-types.workspace = true
 
@@ -53,6 +57,7 @@ reth-rpc-server-types.workspace = true
 alloy-primitives.workspace = true
 alloy-evm.workspace = true
 alloy-consensus.workspace = true
+op-alloy-consensus.workspace = true
 op-alloy-network.workspace = true
 
 # revm

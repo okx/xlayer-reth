@@ -111,7 +111,7 @@ pub fn verdict_for(
             verdict: Verdict::Allow,
             actions: None,
         },
-        Ok(MatchOutcome::Deny) => AuditResult {
+        Ok(MatchOutcome::DenyWithContext { .. } | MatchOutcome::Deny) => AuditResult {
             tx_hash: format!("{tx_hash:#x}"),
             source_hash: req.source_hash.clone(),
             verdict: Verdict::Deny,
