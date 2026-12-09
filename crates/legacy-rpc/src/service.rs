@@ -42,6 +42,7 @@ pub fn is_legacy_routable(method: &str) -> bool {
             | "debug_traceBlockByNumber"
             | "debug_traceBlockByHash"
             | "debug_traceCall"
+            | "trace_filter"
     )
 }
 
@@ -199,6 +200,8 @@ where
 
             if method == "eth_getLogs" {
                 crate::get_logs::handle_eth_get_logs(req, client, config, inner).await
+            } else if method == "trace_filter" {
+                crate::trace_filter::handle_trace_filter(req, client, config, inner).await
             } else if method == "debug_traceBlockByHash" {
                 // Debug trace methods route deterministically by the target block's
                 // height relative to the cutoff.

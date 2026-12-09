@@ -1,6 +1,7 @@
 pub mod get_logs;
 pub mod layer;
 pub mod service;
+pub mod trace_filter;
 
 use std::sync::Arc;
 

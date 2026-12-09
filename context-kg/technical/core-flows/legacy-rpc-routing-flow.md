@@ -35,11 +35,16 @@ LegacyRpcRouterService
        │       │       │       └── Otherwise → forward to local
        │       │       └── If latest/pending/safe/finalized → forward to local
        │       │
-       │       └── eth_getLogs (special handling)
-       │               ├── Parse filter params (block range or block hash)
-       │               ├── Pure legacy (entire range < cutoff)
-       │               ├── Pure local (entire range >= cutoff)
-       │               └── Hybrid (split at cutoff, merge results)
+       │       ├── eth_getLogs (special handling)
+       │       │       ├── Parse filter params (block range or block hash)
+       │       │       ├── Pure legacy (entire range < cutoff)
+       │       │       ├── Pure local (entire range >= cutoff)
+       │       │       └── Hybrid (split at cutoff, merge results)
+       │       │
+       │       └── trace_filter (same range rules as eth_getLogs, no block hash)
+       │               ├── Pure legacy (toBlock < cutoff) → original request
+       │               ├── Pure local (fromBlock >= cutoff) → original request
+       │               └── Hybrid (split at cutoff, merge by numeric blockNumber)
        │
        ▼
 Response returned to user
@@ -89,6 +94,25 @@ Split into:
 Results merged: sorted by (blockNumber, logIndex), deduplicated
 ```
 
+## Hybrid trace_filter (XLOP-1350)
+
+Same split as `eth_getLogs`, applied to the first filter object:
+
+```
+[fromBlock=100, toBlock=500] with cutoff=300
+
+Split into:
+  Legacy request:  [fromBlock=0x64, toBlock=0x12b]   (block 299)
+  Local request:   [fromBlock=0x12c, toBlock=<caller's toBlock>]
+
+Results merged: concatenated, stably sorted by numeric blockNumber; no global
+after/count and no dedup. A side returning a standard RPC error is treated as [].
+```
+
+- Non-range filter fields (`fromAddress`, `toAddress`, `mode`, `after`, `count`) are sent unchanged to both sides.
+- A block-tag `toBlock` (`latest`/`pending`/`safe`/`finalized`) is dropped from the local half so the local node bounds the range at its head.
+- Single-side legacy failures (connection, timeout, unparseable body) return `-32603` with the caller's id; no local fallback.
+
 ## Configuration
 
 - `--rpc.legacy-url`: Legacy endpoint URL (enables routing when set)
@@ -98,6 +122,6 @@ Results merged: sorted by (blockNumber, logIndex), deduplicated
 ## Key Points
 
 1. Routing is completely transparent to the user — same endpoint serves both historical and current data.
-2. 21 RPC methods support legacy routing (see `module-legacy-rpc.md` for full list).
+2. The routable methods (incl. `trace_filter`) are listed (see `module-legacy-rpc.md` for full list).
 3. Methods not in the routable list are always served locally.
 4. Input validation prevents JSON injection via `is_valid_32_bytes_string()`.

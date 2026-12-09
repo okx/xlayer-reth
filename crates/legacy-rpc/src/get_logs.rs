@@ -40,7 +40,7 @@ use crate::is_valid_32_bytes_string;
 /// Returns Some(0) for "earliest"
 /// Returns Some(block_num) for hex block numbers
 #[inline]
-fn parse_block_number_string(s: &str) -> Option<u64> {
+pub(crate) fn parse_block_number_string(s: &str) -> Option<u64> {
     match s {
         // Don't route these to legacy (use current chain state)
         "latest" | "pending" | "safe" | "finalized" => Some(u64::MAX),
@@ -110,7 +110,7 @@ fn parse_eth_get_logs_params(params: &str) -> Option<GetLogsParams> {
 
 /// Modify eth_getLogs request to use custom fromBlock and toBlock
 /// Returns a new Request with modified parameters
-fn modify_eth_get_logs_params<'a>(
+pub(crate) fn modify_eth_get_logs_params<'a>(
     original_req: &Request<'a>,
     from_block: Option<u64>,
     to_block: Option<u64>,
@@ -158,6 +158,25 @@ fn merge_eth_get_logs_responses(
     local_response: MethodResponse,
     request_id: Id,
 ) -> MethodResponse {
+    merge_range_responses(legacy_response, local_response, request_id, |log| {
+        log.get("blockNumber")
+            .and_then(|v| v.as_str())
+            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Merge the legacy and local responses of a request split at the cutoff.
+///
+/// The `result` arrays are concatenated (legacy first) and stably sorted by the
+/// block number that `block_number_of` extracts from each item. A side without
+/// a `result` array (e.g. a standard JSON-RPC error) contributes no items.
+pub(crate) fn merge_range_responses(
+    legacy_response: MethodResponse,
+    local_response: MethodResponse,
+    request_id: Id,
+    block_number_of: fn(&serde_json::Value) -> u64,
+) -> MethodResponse {
     // Parse both responses
     let legacy_json = legacy_response.as_json().get();
     let local_json = local_response.as_json().get();
@@ -180,30 +199,15 @@ fn merge_eth_get_logs_responses(
         local_parsed.get("result").and_then(|r| r.as_array()).cloned().unwrap_or_default();
 
     // Merge the arrays
-    let mut merged_logs = legacy_result;
-    merged_logs.extend(local_result);
+    let mut merged = legacy_result;
+    merged.extend(local_result);
 
-    // Sort by block number, then transaction index, then log index
-    merged_logs.sort_by(|a, b| {
-        // Compare block numbers
-        let block_a = a
-            .get("blockNumber")
-            .and_then(|v| v.as_str())
-            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-            .unwrap_or(0);
-
-        let block_b = b
-            .get("blockNumber")
-            .and_then(|v| v.as_str())
-            .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-            .unwrap_or(0);
-
-        // Separated by cutoff point, won't need to compare equal block numbers
-        block_a.cmp(&block_b)
-    });
+    // Separated by cutoff point, won't need to compare equal block numbers.
+    // `sort_by_key` is stable, so items of the same block keep their order.
+    merged.sort_by_key(block_number_of);
 
     // Create merged response
-    let merged_result = serde_json::Value::Array(merged_logs);
+    let merged_result = serde_json::Value::Array(merged);
     let payload = jsonrpsee_types::ResponsePayload::success(&merged_result).into();
 
     MethodResponse::response(request_id, payload, usize::MAX)

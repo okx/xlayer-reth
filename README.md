@@ -181,6 +181,16 @@ routed to the legacy endpoint returns its error/timeout directly to the client
 with no local retry. If `--rpc.legacy-url` is unset, all four methods are served
 locally unchanged.
 
+`trace_filter` is routed by the `fromBlock`/`toBlock` range of its filter object,
+using the same rules as `eth_getLogs`: a range entirely below the cutoff goes to
+the legacy endpoint, a range starting at or after the cutoff is served locally,
+and a range spanning the cutoff is split into legacy `[fromBlock, cutoff-1]` and
+local `[cutoff, toBlock]`, queried in parallel and merged in ascending
+`blockNumber` order. All other filter fields (addresses, `after`, `count`) are
+passed unchanged to both sides, so pagination applies per side and the merged
+result may exceed `count`. As with `eth_getLogs`, a standard RPC error from one
+side of a split query is treated as an empty result for that side.
+
 ## Development
 
 ### Development Commands

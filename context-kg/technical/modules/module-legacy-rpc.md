@@ -16,7 +16,7 @@
 Core routing logic implementing `RpcServiceT`:
 
 **Method Categories**:
-1. **`is_legacy_routable()`** — 21 methods: `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt`, `eth_getTransactionByBlockNumberAndIndex`, `eth_getTransactionByBlockHashAndIndex`, `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash`, `eth_getUncleCountByBlockNumber`, `eth_getUncleCountByBlockHash`, `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_call`, `eth_getTransactionCount`, `eth_getProof`, `eth_getBlockReceipts`, `eth_getLogs`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`, `debug_traceTransaction`
+1. **`is_legacy_routable()`** — 21 methods: `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt`, `eth_getTransactionByBlockNumberAndIndex`, `eth_getTransactionByBlockHashAndIndex`, `eth_getBlockTransactionCountByNumber`, `eth_getBlockTransactionCountByHash`, `eth_getUncleCountByBlockNumber`, `eth_getUncleCountByBlockHash`, `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_call`, `eth_getTransactionCount`, `eth_getProof`, `eth_getBlockReceipts`, `eth_getLogs`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`, `debug_traceTransaction`, `debug_traceCall`, `trace_filter`
 
 2. **`need_parse_block()`** — Methods requiring block parameter extraction for routing decisions
 
@@ -31,12 +31,19 @@ Core routing logic implementing `RpcServiceT`:
 **Routing Logic**:
 - Parse block parameter → determine if below cutoff → route to legacy or local
 - Block hash parameters trigger `eth_getBlockByHash` to resolve block number first
-- `eth_getLogs` has special hybrid handling (see `get_logs.rs`)
+- `eth_getLogs` has special hybrid handling (see `get_logs.rs`); `trace_filter` reuses it (see `trace_filter.rs`)
 
 ### Hybrid eth_getLogs (`get_logs.rs`)
 - Parses filter parameters to extract block ranges
 - Three strategies: Pure Legacy, Pure Local, Hybrid (splits the request at cutoff)
 - `merge_eth_get_logs_responses()`: Merges and deduplicates results sorted by block number
+
+### Hybrid trace_filter (`trace_filter.rs`, XLOP-1350)
+- Same range rules as `eth_getLogs` on the first filter object's `fromBlock`/`toBlock` (`earliest`→0; tags/missing/unrecognized→`u64::MAX`; `from > to` or non-object params → local; missing params → `-32602`)
+- Pure Legacy (`toBlock < cutoff`): original request forwarded unchanged; Pure Local (`fromBlock >= cutoff`): served locally unchanged
+- Hybrid: legacy `[fromBlock, cutoff-1]` + local `[cutoff, toBlock]` in parallel; non-range fields (`fromAddress`/`toAddress`/`mode`/`after`/`count`) unchanged on both sides; no global pagination/dedup
+- Local half keeps the caller's `toBlock`; a block tag `toBlock` is removed so the local node uses its head (local `trace_filter` accepts only numeric bounds and enforces a range limit)
+- Merge via shared `merge_range_responses()` (also used by `eth_getLogs`): stable sort by numeric `blockNumber` (JSON number or `0x` hex); a side without a `result` array counts as empty
 
 ### Input Validation (`lib.rs`)
 - `is_valid_32_bytes_string()`: Validates 32-byte hex strings (0x prefix + 64 hex chars)
