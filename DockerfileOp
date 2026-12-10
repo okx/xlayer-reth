@@ -1,4 +1,4 @@
-FROM lukemathwalker/cargo-chef:latest-rust-1.94 AS chef
+FROM lukemathwalker/cargo-chef:latest-rust-1.99.1 AS chef
 WORKDIR /app
 
 LABEL org.opencontainers.image.source=https://github.com/xlayer/xlayer-reth
@@ -13,8 +13,8 @@ RUN --mount=type=secret,id=copilot,target=/tmp/copilot.pem,required=false \
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
 # Pre-install the toolchain pinned by rust-toolchain.toml as its own cached
-# layer. The base image ships a close-but-not-identical rust 1.94, so rustup
-# would otherwise re-download the exact 1.94.0 + components on every build
+# layer. The base image ships a close-but-not-identical rust 1.99, so rustup
+# would otherwise re-download the exact 1.99.1 + components on every build
 # (the planner/builder cargo invocations run after `COPY . .`, which is
 # invalidated by any source change). Keyed only on rust-toolchain.toml, this
 # layer is reused until the pinned toolchain actually changes.

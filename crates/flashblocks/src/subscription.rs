@@ -19,7 +19,9 @@ use reth_primitives_traits::{
 };
 use reth_rpc::eth::pubsub::EthPubSub;
 use reth_rpc_convert::{transaction::ConvertReceiptInput, RpcConvert};
-use reth_rpc_eth_api::{EthApiTypes, RpcNodeCore, RpcReceipt, RpcTransaction};
+use reth_rpc_eth_api::{
+    helpers::EthSubscriptions, EthApiTypes, RpcNodeCore, RpcReceipt, RpcTransaction,
+};
 use reth_rpc_eth_types::utils::calculate_gas_used_and_next_log_index;
 use reth_rpc_server_types::result::{internal_rpc_err, invalid_params_rpc_err};
 use reth_storage_api::BlockNumReader;
@@ -78,7 +80,7 @@ pub struct FlashblocksPubSub<Eth: EthApiTypes, N: NodePrimitives> {
 
 impl<Eth: EthApiTypes, N: NodePrimitives> FlashblocksPubSub<Eth, N>
 where
-    Eth: RpcNodeCore<Primitives = N> + 'static,
+    Eth: RpcNodeCore<Primitives = N> + EthSubscriptions + 'static,
     Eth::Provider: BlockNumReader,
     Eth::RpcConvert: RpcConvert<Primitives = N> + Clone,
 {
@@ -154,7 +156,7 @@ where
 impl<Eth: EthApiTypes, N: NodePrimitives>
     FlashblocksPubSubApiServer<RpcTransaction<Eth::NetworkTypes>> for FlashblocksPubSub<Eth, N>
 where
-    Eth: RpcNodeCore<Primitives = N> + 'static,
+    Eth: RpcNodeCore<Primitives = N> + EthSubscriptions + 'static,
     Eth::Provider: BlockNumReader,
     Eth::RpcConvert: RpcConvert<Primitives = N> + Clone,
 {

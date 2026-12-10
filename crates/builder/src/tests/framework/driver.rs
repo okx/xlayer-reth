@@ -133,7 +133,7 @@ impl<RpcProtocol: Protocol> ChainDriver<RpcProtocol> {
                 source_hash: B256::default(),
                 from: address!("DeaDDEaDDeAdDeAdDEAdDEaddeAddEAdDEAd0001"),
                 to: TxKind::Call(address!("4200000000000000000000000000000000000015")),
-                mint: 0,
+                mint: U256::ZERO,
                 value: U256::default(),
                 gas_limit: 210000,
                 is_system_transaction: false,

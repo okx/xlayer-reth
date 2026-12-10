@@ -29,6 +29,7 @@ use reth_optimism_node::{OpEngineTypes, OpPayloadBuilderAttributes};
 use reth_optimism_payload_builder::OpBuiltPayload;
 use reth_optimism_primitives::OpReceipt;
 use reth_primitives_traits::SealedHeader;
+use reth_provider::StateProvider as _;
 use reth_tasks::TaskExecutor;
 
 /// Handles newly built or received flashblock payloads.
@@ -228,7 +229,7 @@ where
 
     let state_provider =
         client.state_by_block_hash(parent_hash).wrap_err("failed to get state for parent hash")?;
-    let db = StateProviderDatabase::new(&state_provider);
+    let db = StateProviderDatabase::new((&state_provider).into_evm_state_provider());
     let mut state =
         State::builder().with_database(cached_reads.as_db_mut(db)).with_bundle_update().build();
 

@@ -197,6 +197,7 @@ impl<C: ChainSpecParser<ChainSpec = OpChainSpec>> GenGenesisCommand<C> {
             base_fee_per_gas: template_genesis.base_fee_per_gas,
             excess_blob_gas: template_genesis.excess_blob_gas,
             blob_gas_used: template_genesis.blob_gas_used,
+            slot_number: template_genesis.slot_number,
         };
 
         // Write output files, cleaning up partial files on failure

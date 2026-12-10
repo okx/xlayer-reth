@@ -1,7 +1,7 @@
 [workspace.package]
 version = "0.0.7"
 edition = "2024"
-rust-version = "1.94.0"
+rust-version = "1.99.1"
 license = "MIT OR Apache-2.0"
 homepage = "https://github.com/okx/xlayer-reth.git"
 repository = "https://github.com/okx/xlayer-reth.git"
@@ -30,7 +30,10 @@ members = [
 ]
 default-members = ["bin/node"]
 
-[workspace.lints]
+[workspace.lints.clippy]
+# Rust 1.99 clippy flags `#[async_trait]` methods, whose boxed future is already `#[must_use]`.
+# Same setting as deps/optimism/rust/Cargo.toml.
+double_must_use = "allow"
 
 # ==============================================================================
 # Build Profiles
@@ -83,68 +86,83 @@ xlayer-version = { path = "crates/version" }
 # For X Layer
 xlayer-trace-monitor = { git = "https://github.com/okx/xlayer-toolkit", rev = "fca257d4275f0fd72969e4b166a891d1ef3308f0" }
 
-# okx/reth rev aligned with deps/optimism (reth v2.3.0) rust workspace.
+# okx/reth rev aligned with deps/optimism (okx/reth xl/upstream-merge/reth-v2.8.1, based on op-v2.8.1-0 / reth e3c4d7bd) rust workspace.
 # ==============================================================================
-reth = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-basic-payload-builder = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-chain-state = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-chainspec = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-cli = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-cli-commands = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-cli-util = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-db = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-db-api = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-db-models = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-engine-primitives = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-engine-tree = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-errors = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-ethereum-forks = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-evm = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-exex = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-execution-types = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-ipc = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-metrics = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-network-peers = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-node-api = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-node-builder = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-node-core = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-node-types = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-payload-builder = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-payload-builder-primitives = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-payload-primitives = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-payload-util = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-primitives-traits = { version = "0.4.1", default-features = false }
-reth-provider = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-revm = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-rpc = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-rpc-api = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-rpc-convert = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-rpc-engine-api = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-rpc-eth-api = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-rpc-eth-types = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-rpc-layer = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-rpc-builder = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-rpc-server-types = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-static-file-types = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-storage-api = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-tasks = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-testing-utils = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-tokio-util = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-tracing = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-tracing-otlp = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-transaction-pool = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-trie = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-trie-common = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d", default-features = false }
-reth-trie-db = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-trie-parallel = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
+# reth v2.8.1 added `jit` (revmc/LLVM) and `gmp` to the `reth` crate's default
+# features. Neither is used by the OP/XLayer execution path, so keep the
+# pre-upgrade default set (reth-revm/portable is enabled on `reth-revm` below).
+reth = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false, features = [
+    "jemalloc",
+    "otlp",
+    "otlp-logs",
+    "js-tracer",
+    "keccak-cache-global",
+    "asm-keccak",
+    "min-trace-logs",
+] }
+reth-basic-payload-builder = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-chain-state = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-chainspec = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false }
+reth-cli = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-cli-commands = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-cli-runner = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-cli-util = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-db = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false }
+reth-db-api = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false }
+reth-db-models = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false }
+reth-engine-primitives = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false }
+reth-engine-tree = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-errors = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-ethereum-forks = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false }
+reth-evm = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false }
+reth-exex = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-execution-types = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false }
+reth-ipc = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-metrics = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-network-peers = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false }
+reth-node-api = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-node-builder = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-node-core = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-node-metrics = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-node-types = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-payload-builder = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-payload-builder-primitives = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-payload-primitives = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-payload-util = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-primitives-traits = { version = "0.8.2", default-features = false }
+reth-provider = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-revm = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false, features = [
+    "portable",
+] }
+reth-rpc = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-rpc-api = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-rpc-convert = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-rpc-engine-api = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-rpc-eth-api = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-rpc-eth-types = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false }
+reth-rpc-layer = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-rpc-builder = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-rpc-server-types = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-static-file-types = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false }
+reth-storage-api = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false }
+reth-tasks = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-testing-utils = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-tokio-util = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-tracing = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false }
+reth-tracing-otlp = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-transaction-pool = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-trie = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-trie-common = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6", default-features = false }
+reth-trie-db = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-trie-parallel = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
 
 # xlayer tools
-reth-codecs = { version = "0.4.1", default-features = false, features = [
+reth-codecs = { version = "0.8.2", default-features = false, features = [
     "alloy",
 ] }
-reth-stages-types = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-static-file = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
-reth-prune-types = { git = "https://github.com/okx/reth", rev = "f60420aaac6457295a38b66bd544bab28ab6ec5d" }
+reth-stages-types = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-static-file = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
+reth-prune-types = { git = "https://github.com/okx/reth", rev = "25e3632888c86e2c585998f15104b9718439f4f6" }
 
 # ==============================================================================
 # Reth Optimism Dependencies (from local optimism/rust op-reth)
@@ -166,9 +184,9 @@ reth-optimism-storage = { path = "deps/optimism/rust/op-reth/crates/storage/" }
 reth-optimism-txpool = { path = "deps/optimism/rust/op-reth/crates/txpool/" }
 
 # ==============================================================================
-# Revm Dependencies (aligned with reth v2.1.0)
+# Revm Dependencies (aligned with deps/optimism rust workspace, reth v2.8.1)
 # ==============================================================================
-revm = { version = "40.0.3", features = [
+revm = { version = "43.0.3", features = [
     "std",
     "secp256k1",
     "optional_balance_check",
@@ -178,39 +196,37 @@ revm = { version = "40.0.3", features = [
 op-revm = { version = "20.0.0", path = "deps/optimism/rust/op-revm/", default-features = false }
 
 # ==============================================================================
-# Alloy Dependencies (pinned to exact versions used by reth v2.1.0)
-# Note: reth v2.1.0 still pins alloy-primitives + alloy-sol-types to 1.5.6 even
-# though the higher-level alloy crates moved to 2.0.0.
+# Alloy Dependencies (aligned with deps/optimism rust workspace, reth v2.8.1)
 # ==============================================================================
 alloy-chains = { version = "0.2.33", default-features = false }
-alloy-contract = { version = "2.0.5" }
-alloy-consensus = { version = "2.0.5", default-features = false }
-alloy-eips = { version = "2.0.5", default-features = false }
-alloy-eip7928 = { version = "0.4.0", default-features = false }
-alloy-evm = { version = "0.36.0", default-features = false }
-alloy-genesis = { version = "2.0.5", default-features = false }
-alloy-json-rpc = { version = "2.0.5" }
-alloy-network = { version = "2.0.5", default-features = false }
-alloy-primitives = { version = "1.6.0", default-features = false, features = [
+alloy-contract = { version = "2.5.0" }
+alloy-consensus = { version = "2.5.0", default-features = false }
+alloy-eips = { version = "2.5.0", default-features = false }
+alloy-eip7928 = { version = "0.4.10", default-features = false }
+alloy-evm = { version = "0.39.0", default-features = false }
+alloy-genesis = { version = "2.5.0", default-features = false }
+alloy-json-rpc = { version = "2.5.0" }
+alloy-network = { version = "2.5.0", default-features = false }
+alloy-primitives = { version = "1.6.1", default-features = false, features = [
     "map-foldhash",
 ] }
-alloy-provider = { version = "2.0.5" }
-alloy-rlp = { version = "0.3.13", default-features = false, features = [
+alloy-provider = { version = "2.5.0" }
+alloy-rlp = { version = "0.3.16", default-features = false, features = [
     "core-net",
 ] }
-alloy-dyn-abi = { version = "1.6" }
-alloy-rpc-client = { version = "2.0.5" }
-alloy-rpc-types-beacon = { version = "2.0.5", features = ["ssz"] }
-alloy-rpc-types-engine = { version = "2.0.5", default-features = false }
-alloy-rpc-types-eth = { version = "2.0.5" }
-alloy-serde = { version = "2.0.5" }
-alloy-signer-local = { version = "2.0.5", default-features = false }
-alloy-sol-types = { version = "1.6.0", default-features = false }
-alloy-transport-http = { version = "2.0.5", features = [
+alloy-dyn-abi = { version = "1.6.1" }
+alloy-rpc-client = { version = "2.5.0" }
+alloy-rpc-types-beacon = { version = "2.5.0", features = ["ssz"] }
+alloy-rpc-types-engine = { version = "2.5.0", default-features = false }
+alloy-rpc-types-eth = { version = "2.5.0" }
+alloy-serde = { version = "2.5.0" }
+alloy-signer-local = { version = "2.5.0", default-features = false }
+alloy-sol-types = { version = "1.6.1", default-features = false }
+alloy-transport-http = { version = "2.5.0", features = [
     "reqwest-rustls-tls",
 ], default-features = false }
-alloy-transport = { version = "2.0.5" }
-alloy-hardforks = { version = "0.4.7", default-features = false }
+alloy-transport = { version = "2.5.0" }
+alloy-hardforks = { version = "0.4.11", default-features = false }
 
 # op-alloy (from local optimism/rust, with version for compat)
 alloy-op-evm = { version = "0.32.0", path = "deps/optimism/rust/alloy-op-evm/", default-features = false }

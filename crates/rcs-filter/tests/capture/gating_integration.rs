@@ -1271,6 +1271,109 @@ fn runtime_forced_real_log_mismatch_fails_closed_through_composite() {
 /// Runtime bytecode: `PUSH1 0; SLOAD; POP; STOP` — reads (warms) storage slot 0.
 const WARMING_CONTRACT_CODE: [u8; 5] = [0x60, 0x00, 0x54, 0x50, 0x00];
 
+/// Test refund policy that credits block-scoped warming: a normal tx earns a refund when it calls
+/// an account an earlier tx of the same block already called.
+///
+/// The stock `OpEvmFactory` uses `post_exec::NullRefundPolicy` (refund production is isolated
+/// behind a test-only fixture upstream, okx/optimism@20818c5b), so the composite's post-exec
+/// behavior is observed through this policy instead.
+#[derive(Debug, Default)]
+struct WarmingRefundPolicy {
+    current_kind: Option<post_exec::PostExecTxKind>,
+    warm: std::collections::HashSet<Address>,
+    touched: Vec<Address>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct WarmingRefundPolicyFactory;
+
+impl post_exec::PostExecRefundPolicyFactory for WarmingRefundPolicyFactory {
+    type Policy = WarmingRefundPolicy;
+
+    fn create(&self) -> Self::Policy {
+        WarmingRefundPolicy::default()
+    }
+}
+
+impl post_exec::PostExecRefundInspector for WarmingRefundPolicy {
+    type Checkpoint = std::collections::HashSet<Address>;
+
+    fn begin_tx(&mut self, ctx: post_exec::PostExecTxContext) {
+        self.current_kind = Some(ctx.kind);
+        self.touched.clear();
+    }
+
+    fn note_account_touch(&mut self, _address: Address) {}
+
+    fn finish_tx(&mut self) -> post_exec::PostExecExecutedTx {
+        let rewarmed = self.touched.iter().any(|address| self.warm.contains(address));
+        self.warm.extend(self.touched.drain(..));
+        let refund_total = u64::from(
+            self.current_kind.take() == Some(post_exec::PostExecTxKind::Normal) && rewarmed,
+        );
+        post_exec::PostExecExecutedTx { refund_total, refund_events: Vec::new() }
+    }
+
+    fn inspect_step<CTX>(
+        &mut self,
+        _interp: &mut revm::interpreter::Interpreter,
+        _context: &mut CTX,
+    ) where
+        CTX: revm::context::ContextTr<Journal: revm::inspector::JournalExt>,
+    {
+    }
+
+    fn inspect_call<CTX>(&mut self, _context: &mut CTX, inputs: &mut revm::interpreter::CallInputs)
+    where
+        CTX: revm::context::ContextTr<Journal: revm::inspector::JournalExt>,
+    {
+        self.touched.push(inputs.target_address);
+    }
+
+    fn inspect_call_end<CTX>(
+        &mut self,
+        _context: &mut CTX,
+        _inputs: &revm::interpreter::CallInputs,
+        _outcome: &revm::interpreter::CallOutcome,
+    ) where
+        CTX: revm::context::ContextTr<Journal: revm::inspector::JournalExt>,
+    {
+    }
+
+    fn inspect_create<CTX>(
+        &mut self,
+        _context: &mut CTX,
+        _inputs: &mut revm::interpreter::CreateInputs,
+    ) where
+        CTX: revm::context::ContextTr<Journal: revm::inspector::JournalExt>,
+    {
+    }
+
+    fn inspect_create_end<CTX>(
+        &mut self,
+        _context: &mut CTX,
+        _inputs: &revm::interpreter::CreateInputs,
+        _outcome: &revm::interpreter::CreateOutcome,
+    ) where
+        CTX: revm::context::ContextTr<Journal: revm::inspector::JournalExt>,
+    {
+    }
+
+    fn inspect_selfdestruct(&mut self, _contract: Address, _target: Address, _value: U256) {}
+
+    fn checkpoint(&mut self) -> Self::Checkpoint {
+        self.warm.clone()
+    }
+
+    fn revert_to_checkpoint(
+        &mut self,
+        checkpoint: Self::Checkpoint,
+    ) -> Result<(), post_exec::RevertToCheckpointError> {
+        self.warm = checkpoint;
+        Ok(())
+    }
+}
+
 #[test]
 fn composite_post_exec_warming_preserved_with_rcs_inspector_inner() {
     // R9 item 2d / spec §8 item 9. Making `RcsInspector` the composite's INNER inspector must NOT
@@ -1284,14 +1387,15 @@ fn composite_post_exec_warming_preserved_with_rcs_inspector_inner() {
     db.insert_account_info(caller(), account(1_000_000_000, None));
     db.insert_account_info(target, account(0, Some(WARMING_CONTRACT_CODE.to_vec())));
 
-    let mut evm = OpEvmFactory::<OpTx>::default().create_evm_with_inspector(
-        db,
-        EvmEnv::new(
-            CfgEnv::new_with_spec(OpSpecId::JOVIAN),
-            BlockEnv { gas_limit: 30_000_000, ..Default::default() },
-        ),
-        RcsInspector::native_only_for_test(16),
-    );
+    let mut evm = OpEvmFactory::<OpTx, WarmingRefundPolicyFactory>::new(WarmingRefundPolicyFactory)
+        .create_evm_with_inspector(
+            db,
+            EvmEnv::new(
+                CfgEnv::new_with_spec(OpSpecId::JOVIAN),
+                BlockEnv { gas_limit: 30_000_000, ..Default::default() },
+            ),
+            RcsInspector::native_only_for_test(16),
+        );
 
     // `transact` does not commit here, so nonce 0 is reused across both txs (as in the upstream
     // OpEvm post-exec test); block-scoped warming is carried on the composite across the two txs.

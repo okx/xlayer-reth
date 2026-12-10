@@ -427,8 +427,8 @@ impl FlashblocksBuilderTx {
     fn new_simulation_state(
         state_provider: impl StateProvider,
         db: &State<impl Database>,
-    ) -> State<StateProviderDatabase<impl StateProvider>> {
-        let state = StateProviderDatabase::new(state_provider);
+    ) -> State<impl Database + DatabaseRef> {
+        let state = StateProviderDatabase::new(state_provider.into_evm_state_provider());
 
         State::builder()
             .with_database(state)

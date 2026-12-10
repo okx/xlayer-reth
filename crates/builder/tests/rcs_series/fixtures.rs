@@ -121,7 +121,7 @@ pub(crate) fn deposit_to(to: Address) -> WithEncoded<OpTransactionSigned> {
         source_hash: B256::repeat_byte(0x33),
         from: DEPOSITOR,
         to: alloy_primitives::TxKind::Call(to),
-        mint: 0,
+        mint: U256::ZERO,
         value: U256::ZERO,
         gas_limit: 1_000_000,
         is_system_transaction: false,

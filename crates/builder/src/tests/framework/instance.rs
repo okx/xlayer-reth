@@ -36,10 +36,9 @@ use reth_optimism_cli::commands::Commands;
 use reth_optimism_evm::xlayer_gasless_contract;
 use reth_optimism_node::{
     args::RollupArgs,
-    node::{OpAddOns, OpAddOnsBuilder, OpEngineValidatorBuilder, OpPoolBuilder},
+    node::{OpAddOns, OpAddOnsBuilder, OpPoolBuilder},
     OpNode,
 };
-use reth_optimism_rpc::OpEthApiBuilder;
 use reth_optimism_txpool::OpPooledTransaction;
 use reth_transaction_pool::{AllTransactionsEvents, TransactionPool};
 use std::{
@@ -106,13 +105,12 @@ impl LocalInstance {
         let da_config = builder_config.da_config.clone();
         let gas_limit_config = builder_config.gas_limit_config.clone();
 
-        let addons: OpAddOns<_, OpEthApiBuilder, OpEngineValidatorBuilder> =
-            OpAddOnsBuilder::default()
-                .with_sequencer(rollup_args.sequencer.clone())
-                .with_enable_tx_conditional(rollup_args.enable_tx_conditional)
-                .with_da_config(da_config)
-                .with_gas_limit_config(gas_limit_config)
-                .build();
+        let addons: OpAddOns<_> = OpAddOnsBuilder::default()
+            .with_sequencer(rollup_args.sequencer.clone())
+            .with_enable_tx_conditional(rollup_args.enable_tx_conditional)
+            .with_da_config(da_config)
+            .with_gas_limit_config(gas_limit_config)
+            .build();
 
         let node_builder = NodeBuilder::<_, OpChainSpec>::new(config.clone())
             .with_database(create_test_db(config.clone()))

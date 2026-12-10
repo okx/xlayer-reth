@@ -16,7 +16,6 @@ use reth_optimism_payload_builder::{
     config::{OpDAConfig, OpGasLimitConfig},
     OpPayloadBuilderAttributes,
 };
-use reth_optimism_primitives::OpTransactionSigned;
 
 #[derive(Debug, Clone)]
 pub(super) struct FlashblockHandlerContext {
@@ -76,7 +75,7 @@ impl FlashblockHandlerContext {
 
     pub(super) fn into_flashblocks_builder_ctx(
         self,
-        payload_config: PayloadConfig<OpPayloadBuilderAttributes<OpTransactionSigned>>,
+        payload_config: PayloadConfig<OpPayloadBuilderAttributes>,
         evm_env: EvmEnv<OpSpecId>,
         block_env_attributes: OpNextBlockEnvAttributes,
         cancel: CancellationToken,

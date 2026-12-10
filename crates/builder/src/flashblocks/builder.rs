@@ -39,7 +39,7 @@ use reth_chainspec::EthChainSpec;
 use reth_evm::{execute::BlockBuilder, ConfigureEvm};
 use reth_execution_types::BlockExecutionOutput;
 use reth_node_api::{Block, BuiltPayloadExecutedBlock, PayloadBuilderError};
-use reth_optimism_consensus::{calculate_receipt_root_no_memo_optimism, isthmus};
+use reth_optimism_consensus::{calculate_receipt_root_optimism, isthmus};
 use reth_optimism_evm::{OpEvmConfig, OpNextBlockEnvAttributes};
 use reth_optimism_forks::OpHardforks;
 use reth_optimism_node::{OpBuiltPayload, OpPayloadBuilderAttributes};
@@ -49,7 +49,8 @@ use reth_payload_primitives::BuiltPayload;
 use reth_payload_util::BestPayloadTransactions;
 use reth_primitives_traits::{format_gas, format_gas_throughput, RecoveredBlock};
 use reth_provider::{
-    HashedPostStateProvider, ProviderError, StateRootProvider, StorageRootProvider,
+    EvmStateProviderAdapter, HashedPostStateProvider, ProviderError, StateProvider,
+    StateRootProvider, StorageRootProvider,
 };
 use reth_revm::{
     database::StateProviderDatabase,
@@ -266,7 +267,7 @@ where
     Pool: Clone + Send + Sync,
     Client: Clone + Send + Sync,
 {
-    type Attributes = OpPayloadBuilderAttributes<OpTransactionSigned>;
+    type Attributes = OpPayloadBuilderAttributes;
     type BuiltPayload = OpBuiltPayload;
 
     fn try_build(
@@ -294,9 +295,7 @@ where
 {
     fn get_op_payload_builder_ctx(
         &self,
-        config: reth_basic_payload_builder::PayloadConfig<
-            OpPayloadBuilderAttributes<op_alloy_consensus::OpTxEnvelope>,
-        >,
+        config: reth_basic_payload_builder::PayloadConfig<OpPayloadBuilderAttributes>,
         cancel: CancellationToken,
     ) -> eyre::Result<FlashblocksBuilderCtx> {
         let chain_spec = self.client.chain_spec();
@@ -367,7 +366,7 @@ where
     /// a result indicating success with the payload or an error in case of failure.
     fn build_payload(
         &self,
-        args: BuildArguments<OpPayloadBuilderAttributes<OpTransactionSigned>, OpBuiltPayload>,
+        args: BuildArguments<OpPayloadBuilderAttributes, OpBuiltPayload>,
         resolve_payload: BlockCell<OpBuiltPayload>,
     ) -> Result<(), PayloadBuilderError> {
         let block_build_start_time = Instant::now();
@@ -383,7 +382,7 @@ where
             FlashblocksState::new(self.config.flashblocks_per_block(), disable_state_root);
 
         let state_provider = self.client.state_by_block_hash(ctx.parent().hash())?;
-        let db = StateProviderDatabase::new(&state_provider);
+        let db = StateProviderDatabase::new((&state_provider).into_evm_state_provider());
         // 1. execute the pre steps and seal an early block with that
         let sequencer_tx_start_time = Instant::now();
         let mut state =
@@ -678,7 +677,7 @@ where
 
     #[allow(clippy::too_many_arguments)]
     fn build_next_flashblock<
-        DB: Database<Error = ProviderError> + std::fmt::Debug + AsRef<P>,
+        DB: Database<Error = ProviderError> + std::fmt::Debug + AsRef<EvmStateProviderAdapter<P>>,
         P: StateRootProvider + HashedPostStateProvider + StorageRootProvider,
     >(
         &self,
@@ -1048,7 +1047,7 @@ where
     Pool: PoolBounds,
     Client: ClientBounds,
 {
-    type Attributes = OpPayloadBuilderAttributes<OpTransactionSigned>;
+    type Attributes = OpPayloadBuilderAttributes;
     type BuiltPayload = OpBuiltPayload;
 
     fn try_build(
@@ -1087,7 +1086,7 @@ pub(super) fn build_block<DB, P>(
     calculate_state_root: bool,
 ) -> Result<(OpBuiltPayload, OpFlashblockPayload, BundleState, Vec<B256>), PayloadBuilderError>
 where
-    DB: Database<Error = ProviderError> + AsRef<P>,
+    DB: Database<Error = ProviderError> + AsRef<EvmStateProviderAdapter<P>>,
     P: StateRootProvider + HashedPostStateProvider + StorageRootProvider,
 {
     // We use it to preserve state, so we run merge_transitions on transition state at most once
@@ -1111,12 +1110,17 @@ where
         ));
     }
 
-    let receipts_root = calculate_receipt_root_no_memo_optimism(
-        &info.receipts,
+    // Reuse the receipt blooms for the block bloom instead of hashing every log twice.
+    let receipts_with_bloom =
+        info.receipts.iter().map(TxReceipt::with_bloom_ref).collect::<Vec<_>>();
+    let receipts_root = calculate_receipt_root_optimism(
+        &receipts_with_bloom,
         &ctx.chain_spec,
-        ctx.attributes().timestamp(),
+        ctx.attributes().timestamp,
     );
-    let logs_bloom = alloy_primitives::logs_bloom(info.receipts.iter().flat_map(|r| r.logs()));
+    let logs_bloom = receipts_with_bloom
+        .iter()
+        .fold(alloy_primitives::Bloom::ZERO, |acc, receipt| acc | receipt.bloom_ref());
 
     // TODO: maybe recreate state with bundle in here
     // calculate the state root
@@ -1126,13 +1130,13 @@ where
     let mut trie_updates_to_cache: Option<Arc<TrieUpdates>> = None;
 
     if calculate_state_root {
-        let state_provider = state.database.as_ref();
+        let state_provider = &state.database.as_ref().0;
 
         // prev_trie_updates is None for the first flashblock.
         let prev_trie = fb_state.as_deref().and_then(|s| s.prev_trie_updates.clone());
         let flashblock_index = fb_state.as_deref().map(|s| s.flashblock_index()).unwrap_or(0);
 
-        hashed_state = state_provider.hashed_post_state(&state.bundle_state);
+        hashed_state = state_provider.hashed_post_state(&state.bundle_state)?;
 
         let trie_output;
         (state_root, trie_output) = if let Some(prev_trie) = prev_trie {
@@ -1159,7 +1163,7 @@ where
                 "Using full state root calculation"
             );
 
-            state.database.as_ref().state_root_with_updates(hashed_state.clone()).inspect_err(
+            state.database.as_ref().0.state_root_with_updates(hashed_state.clone()).inspect_err(
                 |err| {
                     warn!(
                         target: "payload_builder",
@@ -1197,7 +1201,7 @@ where
             // withdrawals root field in block header is used for storage root of L2 predeploy
             // `l2tol1-message-passer`
             Some(
-                isthmus::withdrawals_root(&state.bundle_state, state.database.as_ref())
+                isthmus::withdrawals_root(&state.bundle_state, &state.database.as_ref().0)
                     .map_err(PayloadBuilderError::other)?,
             )
         } else if ctx.chain_spec.is_canyon_active_at_timestamp(ctx.attributes().timestamp()) {
@@ -1357,6 +1361,8 @@ where
             withdrawals: ctx.withdrawals().cloned().unwrap_or_default().to_vec(),
             withdrawals_root: withdrawals_root.unwrap_or_default(),
             blob_gas_used,
+            // The X Layer flashblocks builder never produces SDM post-exec (`0x7D`) transactions.
+            post_exec_tx: None,
         },
         metadata,
     };
@@ -1435,7 +1441,7 @@ fn calculate_state_root_on_resolve(
     state_provider: Box<dyn reth::providers::StateProvider>,
 ) -> Result<(B256, TrieUpdates, HashedPostState), PayloadBuilderError> {
     let state_root_start_time = Instant::now();
-    let hashed_state = state_provider.hashed_post_state(&ctx.best_payload.1);
+    let hashed_state = state_provider.hashed_post_state(&ctx.best_payload.1)?;
     let state_root_updates =
         state_provider.state_root_with_updates(hashed_state.clone()).inspect_err(|err| {
             warn!(target: "payload_builder",

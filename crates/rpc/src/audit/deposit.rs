@@ -15,7 +15,7 @@ pub struct DepositTxRequest {
     pub source_hash: String,
     pub from: String,
     pub to: Option<String>,
-    /// Decimal string; must fit in `u128` (see `DepositBuildError::MintOverflowsU128`).
+    /// Decimal string; parsed into `U256` (the deposit log types the mint as `uint256`).
     pub mint: String,
     /// Decimal string; parsed into `U256`.
     pub value: String,
@@ -32,8 +32,8 @@ pub enum DepositBuildError {
     InvalidFrom(String),
     #[error("invalid to address: {0}")]
     InvalidTo(String),
-    #[error("mint value overflows u128: {0}")]
-    MintOverflowsU128(String),
+    #[error("invalid mint: {0}")]
+    InvalidMint(String),
     #[error("invalid value: {0}")]
     InvalidValue(String),
     #[error("invalid data hex: {0}")]
@@ -60,10 +60,8 @@ pub fn build_deposit_tx(
         ),
         None => TxKind::Create,
     };
-    let mint = req
-        .mint
-        .parse::<u128>()
-        .map_err(|_| DepositBuildError::MintOverflowsU128(req.mint.clone()))?;
+    let mint =
+        req.mint.parse::<U256>().map_err(|_| DepositBuildError::InvalidMint(req.mint.clone()))?;
     let value = req
         .value
         .parse::<U256>()
@@ -122,19 +120,29 @@ mod tests {
     }
 
     #[test]
-    fn mint_overflowing_u128_is_rejected() {
+    fn mint_above_u128_is_accepted() {
         let mut req = valid_request();
-        // u128::MAX + 1, as a decimal string.
+        // u128::MAX + 1, as a decimal string: op-node reads the whole uint256 mint word.
         req.mint = "340282366920938463463374607431768211456".to_string();
+        let tx = build_deposit_tx(&req).expect("mint above u128 is valid");
+        let expected = U256::from(u128::MAX) + U256::from(1);
+        assert!(matches!(tx.inner(), OpTxEnvelope::Deposit(dep) if dep.mint == expected));
+    }
+
+    #[test]
+    fn mint_overflowing_u256_is_rejected() {
+        let mut req = valid_request();
+        // U256::MAX + 1, as a decimal string.
+        req.mint = (U256::MAX.to_string() + "0").to_string();
         let err = build_deposit_tx(&req).expect_err("must reject mint overflow");
-        assert!(matches!(err, DepositBuildError::MintOverflowsU128(_)));
+        assert!(matches!(err, DepositBuildError::InvalidMint(_)));
     }
 
     #[test]
     fn mint_zero_is_accepted() {
         let req = valid_request();
         let tx = build_deposit_tx(&req).expect("mint=0 is valid");
-        assert!(matches!(tx.inner(), OpTxEnvelope::Deposit(dep) if dep.mint == 0));
+        assert!(matches!(tx.inner(), OpTxEnvelope::Deposit(dep) if dep.mint.is_zero()));
     }
 
     #[test]

@@ -106,7 +106,7 @@ impl<P: Protocol> ChainDriverExt for ChainDriver<P> {
                 source_hash: B256::default(),
                 from: address, // Set the sender to the address of the account to seed
                 to: TxKind::Create,
-                mint: amount, // Amount to deposit
+                mint: U256::from(amount), // Amount to deposit
                 value: U256::default(),
                 gas_limit: 210000,
                 is_system_transaction: false,
@@ -127,7 +127,7 @@ impl<P: Protocol> ChainDriverExt for ChainDriver<P> {
             source_hash: B256::default(),
             from: address, // Set the sender to the address of the account to seed
             to: TxKind::Create,
-            mint: amount, // Amount to deposit
+            mint: U256::from(amount), // Amount to deposit
             value: U256::default(),
             gas_limit: 210000,
             is_system_transaction: false,

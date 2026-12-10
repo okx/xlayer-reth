@@ -14,7 +14,6 @@ use jsonrpsee::{
 };
 use op_alloy_network::Optimism;
 use op_revm::transaction::OpTxTr;
-use reth_chain_state::BlockState;
 use reth_evm::TxEnvFor;
 use reth_optimism_evm::OpTxEnv;
 use reth_optimism_primitives::OpPrimitives;
@@ -122,13 +121,14 @@ where
                 match pending {
                     // INV-1: return the flashblocks-executed nonce before any pool overlay.
                     Some(pending) => {
-                        let latest_historical = self
+                        let state = self
                             .eth_api
                             .provider()
-                            .history_by_block_hash(pending.block().parent_hash())
+                            .state_with_block_appended(
+                                pending.block().parent_hash(),
+                                pending.pending.executed_block,
+                            )
                             .to_rpc_result()?;
-                        let state =
-                            BlockState::from(pending.pending).state_provider(latest_historical);
                         let nonce =
                             state.account_nonce(&address).to_rpc_result()?.unwrap_or_default();
                         Ok(U256::from(nonce))

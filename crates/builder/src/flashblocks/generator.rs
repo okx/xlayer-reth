@@ -21,7 +21,6 @@ use reth_basic_payload_builder::{
 use reth_node_api::{NodePrimitives, PayloadKind};
 use reth_optimism_node::OpPayloadBuilderAttributes;
 use reth_optimism_payload_builder::OpPayloadAttrs;
-use reth_optimism_primitives::OpTransactionSigned;
 use reth_payload_builder::{
     BuildNewPayload, KeepPayloadJobAlive, PayloadBuilderError, PayloadJob, PayloadJobGenerator,
 };
@@ -127,9 +126,7 @@ where
         + Clone
         + Unpin
         + 'static,
-    Builder: PayloadBuilder<Attributes = OpPayloadBuilderAttributes<OpTransactionSigned>>
-        + Unpin
-        + 'static,
+    Builder: PayloadBuilder<Attributes = OpPayloadBuilderAttributes> + Unpin + 'static,
     Builder::BuiltPayload: Unpin + Clone,
 {
     type Job = BlockPayloadJob<Builder>;
@@ -276,9 +273,7 @@ where
 
 impl<Builder> PayloadJob for BlockPayloadJob<Builder>
 where
-    Builder: PayloadBuilder<Attributes = OpPayloadBuilderAttributes<OpTransactionSigned>>
-        + Unpin
-        + 'static,
+    Builder: PayloadBuilder<Attributes = OpPayloadBuilderAttributes> + Unpin + 'static,
     Builder::BuiltPayload: Unpin + Clone,
 {
     type PayloadAttributes = OpPayloadAttrs;
@@ -469,7 +464,6 @@ mod tests {
     use op_alloy_rpc_types_engine::OpPayloadAttributes;
     use rand::rng;
     use reth_node_api::NodePrimitives;
-    use reth_optimism_payload_builder::OpPayloadPrimitives;
     use reth_optimism_primitives::OpPrimitives;
     use reth_payload_primitives::BuiltPayloadExecutedBlock;
     use reth_primitives_traits::SealedBlock;
@@ -605,9 +599,9 @@ mod tests {
     #[async_trait::async_trait]
     impl<N> PayloadBuilder for MockBuilder<N>
     where
-        N: OpPayloadPrimitives,
+        N: NodePrimitives,
     {
-        type Attributes = OpPayloadBuilderAttributes<N::SignedTx>;
+        type Attributes = OpPayloadBuilderAttributes;
         type BuiltPayload = MockPayload;
 
         fn try_build(
@@ -687,8 +681,7 @@ mod tests {
             let input = BuildNewPayload {
                 attributes: engine_attrs.clone(),
                 parent_hash,
-                cache: None,
-                trie_handle: None,
+                resources: Default::default(),
             };
             let job = generator.new_payload_job(input, id)?;
             let _ = job.await;
@@ -705,8 +698,7 @@ mod tests {
             let input = BuildNewPayload {
                 attributes: engine_attrs.clone(),
                 parent_hash,
-                cache: None,
-                trie_handle: None,
+                resources: Default::default(),
             };
             let mut job = generator.new_payload_job(input, id)?;
             let _ = job.resolve();

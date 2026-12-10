@@ -189,7 +189,7 @@ async fn build_until_included(
             return Ok(block);
         }
     }
-    eyre::bail!("transaction {tx_hash} was not included within the expected number of blocks")
+    Err(eyre::eyre!("transaction {tx_hash} was not included within the expected number of blocks"))
 }
 
 /// With gasless enabled and the whitelist contract approving everything, a zero-priced tx is

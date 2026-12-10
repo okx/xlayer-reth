@@ -11,8 +11,8 @@ repository.workspace = true
 reth-node-core.workspace = true
 
 [build-dependencies]
-vergen = { version = "9.1.0", features = ["cargo", "emit_and_set"] }
-vergen-git2 = "9.1.0"
+vergen = { version = "10.0.1", features = ["build", "cargo", "emit_and_set"] }
+vergen-git2 = "10.0.1"
 
 [lints]
 workspace = true

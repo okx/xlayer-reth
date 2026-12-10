@@ -1,12 +1,15 @@
 #![allow(missing_docs, rustdoc::missing_crate_level_docs)]
 
+mod add_ons;
 mod args;
+mod cli;
 mod payload;
 
 use payload::XLayerPayloadServiceBuilder;
 
+use add_ons::XLayerAddOns;
 use args::XLayerArgs;
-use clap::Parser;
+use cli::Cli;
 use either::Either;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -18,11 +21,9 @@ use reth::{
     builder::{DebugNodeLauncher, EngineNodeLauncher, Node, NodeHandle},
     providers::providers::BlockchainProvider,
 };
-use reth_optimism_cli::Cli;
 use reth_optimism_node::{args::RollupArgs, OpNode};
 use reth_rpc_server_types::RethRpcModule;
 
-use xlayer_chainspec::XLayerChainSpecParser;
 use xlayer_flashblocks::handler::FlashblocksService;
 use xlayer_flashblocks::subscription::FlashblocksPubSub;
 use xlayer_legacy_rpc::{layer::LegacyRpcRouterLayer, LegacyRpcRouterConfig};
@@ -73,7 +74,7 @@ fn main() {
         }
     };
 
-    Cli::<XLayerChainSpecParser, Args>::parse_from(argv)
+    Cli::<Args>::parse_with_denied_args_from(argv)
         .run(|builder, args| async move {
             info!(message = "starting custom X Layer node");
 
@@ -116,7 +117,8 @@ fn main() {
                 xlayer_args.sequencer_mode,
             );
 
-            let add_ons = op_node.add_ons().with_rpc_middleware(LegacyRpcRouterLayer::new(legacy_config));
+            let add_ons = XLayerAddOns::new(op_node.add_ons(), args.rollup_args.enable_tx_conditional)
+                .with_rpc_middleware(LegacyRpcRouterLayer::new(legacy_config));
 
             // Parse and validate bridge intercept configuration
             let bridge_config = args
