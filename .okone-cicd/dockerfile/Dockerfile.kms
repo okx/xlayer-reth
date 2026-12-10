@@ -4,11 +4,11 @@ LABEL org.opencontainers.image.source=https://github.com/xlayer/xlayer-reth
 LABEL org.opencontainers.image.licenses="MIT OR Apache-2.0"
 RUN apt-get update && apt-get -y upgrade && apt-get install -y libclang-dev pkg-config
 
-# Pre-install the toolchain pinned by rust-toolchain.toml (the repo pins 1.99.1, the
+# Pre-install the toolchain pinned by rust-toolchain.toml (the repo pins 1.95.0, the
 # base image ships 1.92). Done as its own cached layer keyed only on
 # rust-toolchain.toml so cook and the final build use the SAME toolchain (otherwise
-# cook compiles with 1.92 and the post-`COPY . .` build re-fingerprints on 1.99.1,
-# busting cargo-chef's dependency cache — or fails if 1.99.1 cannot be fetched late).
+# cook compiles with 1.92 and the post-`COPY . .` build re-fingerprints on 1.95.0,
+# busting cargo-chef's dependency cache — or fails if 1.95.0 cannot be fetched late).
 COPY rust-toolchain.toml .
 RUN rustup show
 

@@ -1,7 +1,7 @@
 [workspace.package]
 version = "0.0.7"
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.95.0"
 license = "MIT OR Apache-2.0"
 homepage = "https://github.com/okx/xlayer-reth.git"
 repository = "https://github.com/okx/xlayer-reth.git"
@@ -31,7 +31,7 @@ members = [
 default-members = ["bin/node"]
 
 [workspace.lints.clippy]
-# Rust 1.99 clippy flags `#[async_trait]` methods, whose boxed future is already `#[must_use]`.
+# Newer clippy (OP pins 1.99) flags `#[async_trait]` methods, whose boxed future is already `#[must_use]`.
 # Same setting as deps/optimism/rust/Cargo.toml.
 double_must_use = "allow"
 
