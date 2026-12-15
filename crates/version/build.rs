@@ -33,8 +33,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let profile = out_dir.rsplit(std::path::MAIN_SEPARATOR).nth(3).unwrap();
     println!("cargo:rustc-env=RETH_BUILD_PROFILE={profile}");
 
-    // Set formatted version strings
-    let pkg_version = env!("CARGO_PKG_VERSION");
+    // Set formatted version strings. `XLAYER_RETH_VERSION` (build-time env var, e.g.
+    // `v0.0.8.1-main`) overrides the displayed version verbatim, since such a value is not valid
+    // semver and cannot live in `Cargo.toml`. Unset or empty keeps the `Cargo.toml` version.
+    println!("cargo:rerun-if-env-changed=XLAYER_RETH_VERSION");
+    let (pkg_version, version_suffix) = match env::var("XLAYER_RETH_VERSION") {
+        Ok(v) if !v.trim().is_empty() => (v.trim().to_owned(), ""),
+        _ => (env!("CARGO_PKG_VERSION").to_owned(), version_suffix),
+    };
 
     println!("cargo:rustc-env=RETH_SHORT_VERSION={pkg_version}{version_suffix} ({sha_short})");
 
