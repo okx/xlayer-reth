@@ -7,3 +7,4 @@ mod candidate_loop;
 mod cross_path;
 mod deposit_execution;
 mod fixtures;
+mod inspector_state_isolation;

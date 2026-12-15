@@ -49,7 +49,10 @@ use reth_primitives_traits::{InMemorySize, SealedHeader, SignedTransaction};
 use reth_revm::{context::Block, State};
 use reth_transaction_pool::{BestTransactionsAttributes, PoolTransaction, TransactionPool};
 use revm::{
-    context::result::ResultAndState, interpreter::as_u64_saturated, DatabaseCommit, Inspector,
+    context::result::ResultAndState,
+    context_interface::{ContextTr, JournalTr},
+    interpreter::as_u64_saturated,
+    DatabaseCommit, Inspector,
 };
 
 use super::rcs::{
@@ -333,7 +336,14 @@ impl FlashblocksBuilderCtx {
         let mut guard = CaptureGuard::new(&mut scope);
         // On the `Err` path `?` early-returns while the guard is still armed, so its `Drop` runs a
         // single `abort_capture`; on `Ok`, `guard.finish` disarms it (no double-abort).
-        let result = guard.scope_mut().evm_mut().transact(tx_env)?;
+        let result = guard.scope_mut().evm_mut().transact(tx_env);
+        if result.is_err() {
+            // `revm-inspector`'s `inspect_tx` returns before finalizing the journal on error,
+            // while this EVM is reused for later candidates in the same flashblock. Discard any
+            // partial caller deduction so a failed transaction cannot leak into the next one.
+            let _ = guard.scope_mut().evm_mut().ctx_mut().journal_mut().finalize();
+        }
+        let result = result?;
         let capture = guard.finish(result.result.logs());
         Ok((result, is_gasless, capture))
     }
