@@ -144,6 +144,7 @@ fn main() {
                 args.xlayer_args.builder.clone(),
                 args.rollup_args.compute_pending_block,
                 rcs_filter_handle.clone(),
+                op_node.da_config.clone(),
             )?
             .with_bridge_config(bridge_config);
 
