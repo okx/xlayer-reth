@@ -84,6 +84,34 @@ impl XLayerPayloadServiceBuilder {
     }
 }
 
+impl<Node, Pool> PayloadServiceBuilder<Node, Pool, OpEvmConfig> for XLayerPayloadServiceBuilder
+where
+    Node: NodeBounds,
+    Pool: PoolBounds,
+{
+    async fn spawn_payload_builder_service(
+        self,
+        ctx: &BuilderContext<Node>,
+        pool: Pool,
+        evm_config: OpEvmConfig,
+    ) -> eyre::Result<reth_payload_builder::PayloadBuilderHandle<<Node::Types as NodeTypes>::Payload>>
+    {
+        match self.builder {
+            XLayerPayloadServiceBuilderInner::Flashblocks(mut flashblocks_builder) => {
+                if let Some(filter) = self.rcs_filter {
+                    flashblocks_builder.config.rcs_filter = Some(filter);
+                }
+                // Use FlashblocksServiceBuilder
+                flashblocks_builder.spawn_payload_builder_service(ctx, pool, evm_config).await
+            }
+            XLayerPayloadServiceBuilderInner::Default(basic_builder) => {
+                // Use BasicPayloadServiceBuilder - it handles all the boilerplate!
+                basic_builder.spawn_payload_builder_service(ctx, pool, evm_config).await
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,33 +140,5 @@ mod tests {
         da_config.set_max_da_size(0, 0);
         assert_eq!(builder.config.da_config.max_da_tx_size(), None);
         assert_eq!(builder.config.da_config.max_da_block_size(), None);
-    }
-}
-
-impl<Node, Pool> PayloadServiceBuilder<Node, Pool, OpEvmConfig> for XLayerPayloadServiceBuilder
-where
-    Node: NodeBounds,
-    Pool: PoolBounds,
-{
-    async fn spawn_payload_builder_service(
-        self,
-        ctx: &BuilderContext<Node>,
-        pool: Pool,
-        evm_config: OpEvmConfig,
-    ) -> eyre::Result<reth_payload_builder::PayloadBuilderHandle<<Node::Types as NodeTypes>::Payload>>
-    {
-        match self.builder {
-            XLayerPayloadServiceBuilderInner::Flashblocks(mut flashblocks_builder) => {
-                if let Some(filter) = self.rcs_filter {
-                    flashblocks_builder.config.rcs_filter = Some(filter);
-                }
-                // Use FlashblocksServiceBuilder
-                flashblocks_builder.spawn_payload_builder_service(ctx, pool, evm_config).await
-            }
-            XLayerPayloadServiceBuilderInner::Default(basic_builder) => {
-                // Use BasicPayloadServiceBuilder - it handles all the boilerplate!
-                basic_builder.spawn_payload_builder_service(ctx, pool, evm_config).await
-            }
-        }
     }
 }
