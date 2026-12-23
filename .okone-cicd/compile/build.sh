@@ -15,10 +15,14 @@ if [[ ! -f deps/optimism/rust/xlayer-kms/Cargo.toml ]]; then
     echo 'Initialize the deps/optimism submodule before building.' >&2
     exit 1
 fi
-if command -v apt-get >/dev/null && ! dpkg -s libclang-dev pkg-config >/dev/null 2>&1; then
+# aws-lc-sys rejects the runner's default cc in its memcmp self-test.
+# libclang-dev provides the library for bindgen, not the compiler driver.
+if command -v apt-get >/dev/null && ! dpkg -s clang libclang-dev pkg-config >/dev/null 2>&1; then
     apt-get update
-    apt-get install -y libclang-dev pkg-config
+    apt-get install -y clang libclang-dev pkg-config
 fi
+export CC=clang
+"$CC" --version
 rustup show
 
 # Isolate the private SDK and lockfile from the checkout.
