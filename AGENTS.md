@@ -1,5 +1,7 @@
 # Repository Instructions
 
+Only create branches whose names match the regular expression `^(main|(feature|bugfix|hotfix|release)/.+|revert-.+)$`.
+
 When creating commits or opening merge requests:
 
 - Write commit messages in English.
