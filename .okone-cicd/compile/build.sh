@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # OKOne compile image: office-registry-vpc.cn-hongkong.cr.aliyuncs.com/inner-public/cargo-chef/latest-rust-1.92/cargo-chef:latest
 # Initialize deps/optimism before compiling. Publish build/ to the image stage.
+# For private SDK access, set GIT_TOKEN or allow this project to use CI_JOB_TOKEN.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 root=$PWD
