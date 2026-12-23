@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Use a Rust compile image with rustup and the native build dependencies.
+# OKOne compile image: office-registry-vpc.cn-hongkong.cr.aliyuncs.com/inner-public/cargo-chef/latest-rust-1.92/cargo-chef:latest
 # Initialize deps/optimism before compiling. Publish build/ to the image stage.
 # For private SDK access, set GIT_TOKEN or allow this project to use CI_JOB_TOKEN.
 set -euo pipefail
@@ -15,14 +15,10 @@ if [[ ! -f deps/optimism/rust/xlayer-kms/Cargo.toml ]]; then
     echo 'Initialize the deps/optimism submodule before building.' >&2
     exit 1
 fi
-# aws-lc-sys rejects the runner's default cc in its memcmp self-test.
-# libclang-dev provides the library for bindgen, not the compiler driver.
-if command -v apt-get >/dev/null && ! dpkg -s clang libclang-dev pkg-config >/dev/null 2>&1; then
-    apt-get update
-    apt-get install -y clang libclang-dev pkg-config
-fi
-export CC=clang
-"$CC" --version
+
+apt-get update
+apt-get -y upgrade
+apt-get install -y libclang-dev pkg-config
 rustup show
 
 # Isolate the private SDK and lockfile from the checkout.
