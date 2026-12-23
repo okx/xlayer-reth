@@ -16,13 +16,50 @@ if [[ ! -f deps/optimism/rust/xlayer-kms/Cargo.toml ]]; then
     exit 1
 fi
 # aws-lc-sys rejects the runner's default cc in its memcmp self-test.
-# libclang-dev provides the library for bindgen, not the compiler driver.
-if command -v apt-get >/dev/null && ! dpkg -s clang libclang-dev pkg-config >/dev/null 2>&1; then
-    apt-get update
-    apt-get install -y clang libclang-dev pkg-config
+# Some images only expose a versioned Clang driver.
+find_clang() {
+    local driver
+    for driver in clang clang-{22..10} /usr/lib/llvm-*/bin/clang; do
+        if command -v "$driver" >/dev/null && "$driver" --version >/dev/null 2>&1; then
+            command -v "$driver"
+            return
+        fi
+    done
+    return 1
+}
+
+if [[ -r /etc/os-release ]]; then
+    grep '^PRETTY_NAME=' /etc/os-release || true
 fi
-export CC=clang
+native_deps_ready() {
+    find_clang >/dev/null || return 1
+    command -v pkg-config >/dev/null || return 1
+    if command -v dpkg-query >/dev/null; then
+        dpkg-query -W -f='${Status}' libclang-dev 2>/dev/null | grep -q 'install ok installed'
+    elif command -v rpm >/dev/null; then
+        rpm -q clang-devel >/dev/null
+    fi
+}
+
+if ! native_deps_ready; then
+    if command -v apt-get >/dev/null; then
+        apt-get update
+        apt-get install -y clang libclang-dev pkg-config
+    elif command -v dnf >/dev/null; then
+        dnf install -y clang clang-devel pkgconf-pkg-config
+    elif command -v microdnf >/dev/null; then
+        microdnf install -y clang clang-devel pkgconf-pkg-config
+    elif command -v yum >/dev/null; then
+        yum install -y clang clang-devel pkgconfig
+    fi
+fi
+if ! CC=$(find_clang); then
+    echo 'No working Clang driver found. Use a compile image with clang, libclang and pkg-config.' >&2
+    exit 1
+fi
+export CC
 "$CC" --version
+pkg-config --version
 rustup show
 
 # Isolate the private SDK and lockfile from the checkout.
