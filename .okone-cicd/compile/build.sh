@@ -47,7 +47,7 @@ GIT_TOKEN="${GIT_TOKEN:-${CI_JOB_TOKEN:-}}" GIT_TERMINAL_PROMPT=0 \
         https://gitlab.okg.com/okcoin-commons/ok-kms-rust.git "$sdk"
 rm -rf "$sdk/.git"
 
-# Reuse Cargo artifacts across builds without a Docker dependency layer.
+# Keep Cargo artifacts outside the temporary SDK checkout so cleanup preserves them.
 export CARGO_TARGET_DIR="$root/target"
 cargo build --profile "$profile" --features "$features" \
     --manifest-path bin/node/Cargo.toml --bin xlayer-reth-node
