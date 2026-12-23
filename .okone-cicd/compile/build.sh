@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# OKOne compile image: office-registry-vpc.cn-hongkong.cr.aliyuncs.com/inner-public/cargo-chef/latest-rust-1.92/cargo-chef:latest
+# Use a Rust compile image with rustup and the native build dependencies.
 # Initialize deps/optimism before compiling. Publish build/ to the image stage.
 # For private SDK access, set GIT_TOKEN or allow this project to use CI_JOB_TOKEN.
 set -euo pipefail
@@ -21,10 +21,10 @@ if command -v apt-get >/dev/null && ! dpkg -s libclang-dev pkg-config >/dev/null
 fi
 rustup show
 
-# Isolate the private SDK, generated sources and lockfile from the checkout.
+# Isolate the private SDK and lockfile from the checkout.
 work=$(mktemp -d "$root/target/okone.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work"/{.cargo,src,cook}
+mkdir -p "$work"/{.cargo,src}
 cat > "$work/.cargo/config.toml" <<'TOML'
 [source.crates-io]
 replace-with = "security-gateway"
@@ -47,16 +47,10 @@ GIT_TOKEN="${GIT_TOKEN:-${CI_JOB_TOKEN:-}}" GIT_TERMINAL_PROMPT=0 \
         https://gitlab.okg.com/okcoin-commons/ok-kms-rust.git "$sdk"
 rm -rf "$sdk/.git"
 
-# Cook needs the real path patches and SDK. Only share compiled artifacts.
+# Reuse Cargo artifacts across builds without a Docker dependency layer.
 export CARGO_TARGET_DIR="$root/target"
-cargo chef prepare --recipe-path "$work/cook/recipe.json"
-cp -R deps rust-toolchain.toml "$work/cook/"
-args=(--profile "$profile" --features "$features" --manifest-path bin/node/Cargo.toml)
-(
-    cd "$work/cook"
-    cargo chef cook "${args[@]}" --recipe-path recipe.json
-)
-cargo build "${args[@]}" --bin xlayer-reth-node
+cargo build --profile "$profile" --features "$features" \
+    --manifest-path bin/node/Cargo.toml --bin xlayer-reth-node
 
 case "$profile" in
     dev|test) profile=debug ;;
