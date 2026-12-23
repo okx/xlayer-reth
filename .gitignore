@@ -1,4 +1,5 @@
 /target
+/build/
 .claude/*
 !.claude/skills/
 .vscode
