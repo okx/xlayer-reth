@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Use a Rust compile image with rustup and the native build dependencies.
+# OKOne compile image: office-registry-vpc.cn-hongkong.cr.aliyuncs.com/inner-public/cargo-chef/latest-rust-1.92/cargo-chef:latest
 # Initialize deps/optimism before compiling. Publish build/ to the image stage.
 # For private SDK access, set GIT_TOKEN or allow this project to use CI_JOB_TOKEN.
 set -euo pipefail
@@ -15,51 +15,10 @@ if [[ ! -f deps/optimism/rust/xlayer-kms/Cargo.toml ]]; then
     echo 'Initialize the deps/optimism submodule before building.' >&2
     exit 1
 fi
-# aws-lc-sys rejects the runner's default cc in its memcmp self-test.
-# Some images only expose a versioned Clang driver.
-find_clang() {
-    local driver
-    for driver in clang clang-{22..10} /usr/lib/llvm-*/bin/clang; do
-        if command -v "$driver" >/dev/null && "$driver" --version >/dev/null 2>&1; then
-            command -v "$driver"
-            return
-        fi
-    done
-    return 1
-}
 
-if [[ -r /etc/os-release ]]; then
-    grep '^PRETTY_NAME=' /etc/os-release || true
-fi
-native_deps_ready() {
-    find_clang >/dev/null || return 1
-    command -v pkg-config >/dev/null || return 1
-    if command -v dpkg-query >/dev/null; then
-        dpkg-query -W -f='${Status}' libclang-dev 2>/dev/null | grep -q 'install ok installed'
-    elif command -v rpm >/dev/null; then
-        rpm -q clang-devel >/dev/null
-    fi
-}
-
-if ! native_deps_ready; then
-    if command -v apt-get >/dev/null; then
-        apt-get update
-        apt-get install -y clang libclang-dev pkg-config
-    elif command -v dnf >/dev/null; then
-        dnf install -y clang clang-devel pkgconf-pkg-config
-    elif command -v microdnf >/dev/null; then
-        microdnf install -y clang clang-devel pkgconf-pkg-config
-    elif command -v yum >/dev/null; then
-        yum install -y clang clang-devel pkgconfig
-    fi
-fi
-if ! CC=$(find_clang); then
-    echo 'No working Clang driver found. Use a compile image with clang, libclang and pkg-config.' >&2
-    exit 1
-fi
-export CC
-"$CC" --version
-pkg-config --version
+apt-get update
+apt-get -y upgrade
+apt-get install -y libclang-dev pkg-config
 rustup show
 
 # Isolate the private SDK and lockfile from the checkout.
