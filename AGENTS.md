@@ -1,6 +1,10 @@
 # Repository Instructions
 
-When creating commits or opening merge requests:
+## Branch naming
+
+Only create branches whose names match the regular expression `^(main|(feature|bugfix|hotfix|release)/.+|revert-.+)$`.
+
+## Commits and merge requests
 
 - Write commit messages in English.
 - Write merge request titles and descriptions in English.
