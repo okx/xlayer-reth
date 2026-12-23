@@ -15,6 +15,10 @@ if [[ ! -f deps/optimism/rust/xlayer-kms/Cargo.toml ]]; then
     echo 'Initialize the deps/optimism submodule before building.' >&2
     exit 1
 fi
+if [[ ! -d deps/optimism/superchain-registry/superchain ]]; then
+    echo 'Initialize deps/optimism/superchain-registry with git submodule update --init --recursive deps/optimism.' >&2
+    exit 1
+fi
 
 apt-get update
 apt-get -y upgrade
@@ -36,8 +40,10 @@ registry = "sparse+https://test-securitygateway.okg.com/cargo/ok-rust-registry/i
 git-fetch-with-cli = true
 TOML
 
-tar --exclude=target --exclude="$sdk" -cf - Cargo.toml Cargo.lock rust-toolchain.toml \
-    bin crates deps/libp2p-yamux deps/optimism/rust | tar -xf - -C "$work/src"
+# op-reth's chainspec build script resolves superchain-registry next to rust/.
+tar --exclude=target --exclude=.git --exclude="$sdk" -cf - Cargo.toml Cargo.lock rust-toolchain.toml \
+    bin crates deps/libp2p-yamux deps/optimism/rust deps/optimism/superchain-registry \
+    | tar -xf - -C "$work/src"
 cd "$work/src"
 # Read the job token only when Git requests credentials. Keep it out of URLs.
 GIT_TOKEN="${GIT_TOKEN:-${CI_JOB_TOKEN:-}}" GIT_TERMINAL_PROMPT=0 \
