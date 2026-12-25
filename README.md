@@ -34,7 +34,7 @@ This project provides a high-performance, production-ready Ethereum execution cl
 - [Contributing](#contributing)
 - [License](#license)
 
-### Why built on top of Reth
+### Why build on Reth?
 
 XLayer Reth is built on top of [Reth](https://github.com/paradigmxyz/reth), extending it with XLayer-specific functionality:
 
