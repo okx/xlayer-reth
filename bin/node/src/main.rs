@@ -215,6 +215,10 @@ fn main() {
                     )?;
                     info!(target: "reth::cli", "xlayer flashblocks eth api overrides initialized");
 
+                    use xlayer_rpc::simulation::{SimulationDebugServer, SimulationEthServer, SimulationRpc};
+                    let simulations = SimulationRpc::new((*new_op_eth_api).clone(),new_op_eth_api.pending_block_rx(),ctx.registry.debug_api());
+                    ctx.modules.add_or_replace_if_module_configured(RethRpcModule::Eth,SimulationEthServer::into_rpc(simulations.clone()))?;
+                    ctx.modules.add_or_replace_if_module_configured(RethRpcModule::Debug,SimulationDebugServer::into_rpc(simulations))?;
                     info!(message = "X Layer RPC modules initialized");
                     Ok(())
                 })
