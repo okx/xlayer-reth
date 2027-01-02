@@ -1,4 +1,4 @@
-//! Flashblocks-aware `eth_getTransactionCount` override.
+//! X Layer raw transaction policy and flashblocks-aware nonce overrides.
 //!
 //! Adds a `"flashblocks"` pseudo-tag to `eth_getTransactionCount` that returns
 //! the account nonce as executed by the most recent flashblock, WITHOUT the
@@ -6,22 +6,36 @@
 //! parameter is delegated unchanged to the upstream `EthApiServer` default.
 
 use alloy_consensus::BlockHeader;
-use alloy_eips::BlockId;
-use alloy_primitives::{Address, U256};
+use alloy_eips::{eip2718::WithEncoded, BlockId};
+use alloy_primitives::{Address, Bytes, B256, U256};
 use jsonrpsee::{
     core::{async_trait, RpcResult},
     proc_macros::rpc,
 };
 use op_alloy_network::Optimism;
-use op_revm::transaction::OpTxTr;
+use op_revm::{
+    transaction::OpTxTr,
+    xlayer_config::{
+        FEATURE_EOA_SIGN_POLICY, XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID,
+        XLAYER_TESTNET_CHAIN_ID,
+    },
+    xlayer_eoa_policy::eoa_sign_disabled_at,
+};
 use reth_chain_state::BlockState;
 use reth_evm::TxEnvFor;
 use reth_optimism_evm::OpTxEnv;
 use reth_optimism_primitives::OpPrimitives;
 use reth_optimism_rpc::{OpEthApi, OpEthApiError};
-use reth_rpc_eth_api::{EthApiServer, FromEvmError, RpcConvert, RpcNodeCore};
+use reth_revm::database::StateProviderDatabase;
+use reth_rpc_eth_api::{
+    helpers::{EthApiSpec, EthTransactions, SpawnBlocking},
+    EthApiServer, FromEvmError, RpcConvert, RpcNodeCore,
+};
+use reth_rpc_eth_types::{utils::recover_raw_transaction, EthApiError};
 use reth_rpc_server_types::result::{internal_rpc_err, ToRpcResult};
-use reth_storage_api::{StateProvider, StateProviderFactory};
+use reth_storage_api::{BlockNumReader, StateProvider, StateProviderFactory};
+use reth_transaction_pool::{PoolPooledTx, TransactionOrigin};
+use revm::{context::result::EVMError, context_interface::JournalTr, Journal, JournalEntry};
 use tracing::warn;
 
 /// Block tag accepted by flashblocks-aware RPC methods: either a standard
@@ -54,11 +68,13 @@ impl<'de> serde::Deserialize<'de> for FlashblocksBlockId {
     }
 }
 
-/// Self-declared override of `eth_getTransactionCount` that understands the
-/// `"flashblocks"` block tag. Registered via `add_or_replace_if_module_configured`
-/// so it replaces the default dispatch entry for the method.
+/// X Layer overrides for transaction submission and flashblocks-aware nonce queries.
 #[rpc(server, namespace = "eth")]
 pub trait FlashblocksEthApiOverride {
+    /// Reject disabled ECC senders before broadcasting or forwarding the transaction.
+    #[method(name = "sendRawTransaction")]
+    async fn send_raw_transaction(&self, tx: Bytes) -> RpcResult<B256>;
+
     /// Returns the number of transactions sent from `address` at the given block
     /// parameter, honouring the flashblocks-only `"flashblocks"` tag.
     #[method(name = "getTransactionCount")]
@@ -69,9 +85,7 @@ pub trait FlashblocksEthApiOverride {
     ) -> RpcResult<U256>;
 }
 
-/// Flashblocks-aware `eth_getTransactionCount` implementation, wrapping the
-/// concrete [`OpEthApi`] so it can both read flashblock state and delegate to the
-/// upstream default for standard tags.
+/// Wraps [`OpEthApi`] to access chain state and delegate standard RPC behavior.
 pub struct FlashblocksEthApiExt<N, Rpc>
 where
     N: RpcNodeCore,
@@ -105,6 +119,42 @@ where
     TxEnvFor<N::Evm>: OpTxTr + OpTxEnv,
     OpEthApi<N, Rpc>: RpcNodeCore<Primitives = OpPrimitives> + Send + Sync + 'static,
 {
+    async fn send_raw_transaction(&self, tx: Bytes) -> RpcResult<B256> {
+        // The OP pooled envelopes (legacy, 2930, 1559 and 7702) all use an ECC
+        // outer signature. Check only its signer, never a 7702 authority or calldata.
+        let recovered =
+            recover_raw_transaction::<PoolPooledTx<<OpEthApi<N, Rpc> as RpcNodeCore>::Pool>>(&tx)?;
+        let sender = recovered.signer();
+        let chain_id = EthApiSpec::chain_id(&self.eth_api).to::<u64>();
+        if matches!(
+            chain_id,
+            XLAYER_MAINNET_CHAIN_ID | XLAYER_TESTNET_CHAIN_ID | XLAYER_DEVNET_CHAIN_ID
+        ) {
+            self.eth_api
+                .spawn_blocking_io(move |api| {
+                    // Pin both the config and sender slots to the same canonical head.
+                    let head = api.provider().chain_info().map_err(EthApiError::from)?;
+                    let state = api
+                        .provider()
+                        .history_by_block_hash(head.best_hash)
+                        .map_err(EthApiError::from)?;
+                    Ok(check_eoa_sender(
+                        StateProviderDatabase::new(state),
+                        chain_id,
+                        head.best_number.saturating_add(1),
+                        sender,
+                    ))
+                })
+                .await??;
+        }
+        Ok(EthTransactions::send_transaction(
+            &self.eth_api,
+            TransactionOrigin::External,
+            WithEncoded::new(tx, recovered),
+        )
+        .await?)
+    }
+
     async fn transaction_count(
         &self,
         address: Address,
@@ -158,11 +208,106 @@ where
     }
 }
 
+fn check_eoa_sender<DB: alloy_evm::Database>(
+    mut db: DB,
+    chain_id: u64,
+    block: u64,
+    sender: Address,
+) -> RpcResult<()> {
+    let config = alloy_op_evm::load_xlayer_evm_config(&mut db, chain_id, U256::from(block))
+        .xlayer_config
+        .ok_or_else(|| internal_rpc_err("failed to read X Layer config"))?;
+    let (enabled, values) = config.feature_enabled(FEATURE_EOA_SIGN_POLICY);
+    let Some(policy) = values
+        .first()
+        .map(|word| Address::from_word(*word))
+        .filter(|address| enabled && !address.is_zero())
+    else {
+        return Ok(());
+    };
+    let mut journal: Journal<_, JournalEntry> = Journal::new(db);
+    if eoa_sign_disabled_at::<_, EVMError<DB::Error>>(&mut journal, policy, sender)
+        .map_err(|_| internal_rpc_err("failed to read EOA signing policy"))?
+    {
+        return Err(jsonrpsee::types::ErrorObjectOwned::owned(
+            -32003,
+            "eoa sign disabled",
+            None::<()>,
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{FlashblocksBlockId, FLASHBLOCKS_TAG};
     use alloy_eips::BlockId;
     use serde_json::json;
+
+    use super::check_eoa_sender;
+    use alloy_primitives::{Address, U256};
+    use op_revm::{
+        xlayer_config::{
+            record_storage, ConfigRecord, FeatureConfig, RecordSlots, FEATURE_CONFIG_ENABLED,
+            FEATURE_EOA_SIGN_POLICY, XLAYER_CONFIG_ADDRESS, XLAYER_DEVNET_CHAIN_ID,
+        },
+        xlayer_eoa_policy::{eoa_sign_disabled_key, ENABLED_SLOT},
+    };
+    use revm::database::InMemoryDB;
+
+    const POLICY: Address = Address::repeat_byte(0x44);
+    const SENDER: Address = Address::repeat_byte(0x55);
+
+    fn policy_db(policy: Address, enabled: bool) -> InMemoryDB {
+        let mut db = InMemoryDB::default();
+        let record = ConfigRecord {
+            feature_flags: (U256::ONE << FEATURE_CONFIG_ENABLED)
+                | (U256::ONE << FEATURE_EOA_SIGN_POLICY),
+            feature_configs: vec![FeatureConfig {
+                id: FEATURE_EOA_SIGN_POLICY,
+                config_values: vec![policy.into_word()],
+            }],
+            effective_block: U256::from(10),
+        };
+        for (slot, value) in record_storage(RecordSlots::new_config(), &record) {
+            db.insert_account_storage(XLAYER_CONFIG_ADDRESS, slot, value).unwrap();
+        }
+        db.insert_account_storage(policy, ENABLED_SLOT.into(), U256::from(u8::from(enabled)))
+            .unwrap();
+        db.insert_account_storage(policy, eoa_sign_disabled_key(SENDER).into(), U256::ONE).unwrap();
+        db
+    }
+
+    #[test]
+    fn rejects_only_disabled_sender_from_activation_block() {
+        let mut db = policy_db(POLICY, true);
+        check_eoa_sender(&mut db, XLAYER_DEVNET_CHAIN_ID, 9, SENDER).unwrap();
+        check_eoa_sender(&mut db, XLAYER_DEVNET_CHAIN_ID, 10, Address::repeat_byte(0x66)).unwrap();
+        let err = check_eoa_sender(&mut db, XLAYER_DEVNET_CHAIN_ID, 10, SENDER).unwrap_err();
+        assert_eq!(err.code(), -32003);
+        assert_eq!(err.message(), "eoa sign disabled");
+    }
+
+    #[test]
+    fn skips_inactive_or_unconfigured_policy() {
+        for db in [policy_db(POLICY, false), policy_db(Address::ZERO, true), InMemoryDB::default()]
+        {
+            check_eoa_sender(db, XLAYER_DEVNET_CHAIN_ID, 10, SENDER).unwrap();
+        }
+    }
+
+    #[test]
+    fn malformed_config_fails_closed_as_internal_error() {
+        let mut db = policy_db(POLICY, true);
+        db.insert_account_storage(
+            XLAYER_CONFIG_ADDRESS,
+            RecordSlots::new_config().config_word_count,
+            U256::MAX,
+        )
+        .unwrap();
+        let err = check_eoa_sender(db, XLAYER_DEVNET_CHAIN_ID, 10, SENDER).unwrap_err();
+        assert_eq!(err.code(), -32603);
+    }
 
     #[test]
     fn deserializes_flashblocks_tag_to_flashblocks_variant() {

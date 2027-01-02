@@ -204,16 +204,14 @@ fn main() {
                     ))?;
                     info!(target: "reth::cli", "xlayer audit rpc extension enabled");
 
-                    // Register X Layer flashblocks-aware transaction_count override.
-                    // `add_or_replace_if_module_configured` (not `merge_configured`)
-                    // replaces the default `eth_getTransactionCount` dispatch entry;
-                    // `merge_configured` would collide on the duplicate method name.
+                    // Replace eth_sendRawTransaction and eth_getTransactionCount only
+                    // on transports where the eth namespace is enabled.
                     let flashblocks_eth = FlashblocksEthApiExt::new((*new_op_eth_api).clone());
                     ctx.modules.add_or_replace_if_module_configured(
                         RethRpcModule::Eth,
                         FlashblocksEthApiOverrideServer::into_rpc(flashblocks_eth),
                     )?;
-                    info!(target: "reth::cli", "xlayer flashblocks eth api overrides initialized");
+                    info!(target: "reth::cli", "xlayer eth api overrides initialized");
 
                     info!(message = "X Layer RPC modules initialized");
                     Ok(())
