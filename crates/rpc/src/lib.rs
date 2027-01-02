@@ -8,7 +8,7 @@ pub mod xlayer_ext;
 use std::time::Instant;
 // Re-export for convenience
 pub use audit::rpc::{XlayerAuditApiServer, XlayerAuditRpc};
-pub use eth::{FlashblocksEthApiExt, FlashblocksEthApiOverrideServer};
+pub use eth::{XlayerEthApiExt, XlayerEthApiOverrideServer};
 pub use xlayer_ext::{
     PendingFlashBlockProvider, SequencerClientProvider, XlayerRpcExt, XlayerRpcExtApiServer,
 };

@@ -29,7 +29,7 @@ use xlayer_legacy_rpc::{layer::LegacyRpcRouterLayer, LegacyRpcRouterConfig};
 use xlayer_monitor::{start_monitor_handle, start_pool_admission_trace_handle, XLayerMonitor};
 use xlayer_rpc::xlayer_ext::{XlayerRpcExt, XlayerRpcExtApiServer};
 use xlayer_rpc::{
-    FlashblocksEthApiExt, FlashblocksEthApiOverrideServer, XlayerAuditApiServer, XlayerAuditRpc,
+    XlayerAuditApiServer, XlayerAuditRpc, XlayerEthApiExt, XlayerEthApiOverrideServer,
 };
 
 #[global_allocator]
@@ -204,12 +204,12 @@ fn main() {
                     ))?;
                     info!(target: "reth::cli", "xlayer audit rpc extension enabled");
 
-                    // Replace eth_sendRawTransaction and eth_getTransactionCount only
+                    // Replace both raw submission methods and eth_getTransactionCount only
                     // on transports where the eth namespace is enabled.
-                    let flashblocks_eth = FlashblocksEthApiExt::new((*new_op_eth_api).clone());
+                    let xlayer_eth = XlayerEthApiExt::new((*new_op_eth_api).clone());
                     ctx.modules.add_or_replace_if_module_configured(
                         RethRpcModule::Eth,
-                        FlashblocksEthApiOverrideServer::into_rpc(flashblocks_eth),
+                        XlayerEthApiOverrideServer::into_rpc(xlayer_eth),
                     )?;
                     info!(target: "reth::cli", "xlayer eth api overrides initialized");
 

@@ -32,6 +32,8 @@ reth-rpc-server-types.workspace = true
 reth-storage-api.workspace = true
 
 alloy-consensus.workspace = true
+alloy-rpc-types-eth.workspace = true
+metrics.workspace = true
 alloy-eips.workspace = true
 alloy-evm.workspace = true
 alloy-op-evm.workspace = true
