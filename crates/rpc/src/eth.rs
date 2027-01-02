@@ -17,8 +17,8 @@ use op_alloy_network::Optimism;
 use op_revm::{
     transaction::OpTxTr,
     xlayer_config::{
-        FEATURE_EOA_SIGN_POLICY, XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID,
-        XLAYER_TESTNET_CHAIN_ID,
+        read_config_snapshot, FEATURE_EOA_SIGN_POLICY, XLAYER_DEVNET_CHAIN_ID,
+        XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID,
     },
     xlayer_eoa_policy::eoa_sign_disabled_at,
 };
@@ -154,6 +154,7 @@ where
                     &cache,
                     head.best_hash,
                     StateProviderDatabase::new(state),
+                    chain_id,
                     head.best_number.saturating_add(1),
                     sender,
                 ))
@@ -281,22 +282,28 @@ fn check_eoa_sender<DB: alloy_evm::Database>(
     cache: &PolicyCache,
     hash: B256,
     mut db: DB,
+    chain_id: u64,
     block: u64,
     sender: Address,
 ) -> RpcResult<()> {
     let policy = match cache.lookup(hash) {
         Some(policy) => policy,
         None => {
-            use op_revm::xlayer_config::{read_config_snapshot, FEATURE_CONFIG_ENABLED};
-            let config = read_config_snapshot(&mut db, U256::from(block)).map_err(|err| {
+            // Select flags with the EVM's own loader, including the chain legacy defaults
+            // that replace the stored flags while explicit config (bit 0) is disabled.
+            let number = U256::from(block);
+            let loaded = alloy_op_evm::load_xlayer_evm_config(&mut db, chain_id, number);
+            let Some(config) = loaded.xlayer_config else {
+                // The loader fails closed without the cause; read again only to log it.
+                let err = read_config_snapshot(&mut db, number).err();
                 warn!(target: "rpc::eth", %sender, %hash, ?err, "failed to read X Layer config");
-                internal_rpc_err("failed to read X Layer config")
-            })?;
-            // Legacy defaults do not enable EOA signing policy on any X Layer chain.
+                return Err(internal_rpc_err("failed to read X Layer config"));
+            };
             let (enabled, values) = config.feature_enabled(FEATURE_EOA_SIGN_POLICY);
-            let policy = values.first().map(|word| Address::from_word(*word)).filter(|address| {
-                config.feature_enabled(FEATURE_CONFIG_ENABLED).0 && enabled && !address.is_zero()
-            });
+            let policy = values
+                .first()
+                .map(|word| Address::from_word(*word))
+                .filter(|address| enabled && !address.is_zero());
             *cache.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((hash, policy));
             policy
         }
@@ -329,6 +336,7 @@ mod tests {
         xlayer_config::{
             record_storage, ConfigRecord, FeatureConfig, RecordSlots, FEATURE_CONFIG_ENABLED,
             FEATURE_EOA_SIGN_POLICY, XLAYER_CONFIG_ADDRESS, XLAYER_DEVNET_CHAIN_ID,
+            XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID,
         },
         xlayer_eoa_policy::{eoa_sign_disabled_key, ENABLED_SLOT},
     };
@@ -336,6 +344,9 @@ mod tests {
 
     const POLICY: Address = Address::repeat_byte(0x44);
     const SENDER: Address = Address::repeat_byte(0x55);
+    const DEVNET: u64 = XLAYER_DEVNET_CHAIN_ID;
+    const CHAINS: [u64; 3] =
+        [XLAYER_DEVNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID];
 
     fn policy_db(policy: Address, enabled: bool) -> InMemoryDB {
         let mut db = InMemoryDB::default();
@@ -361,8 +372,8 @@ mod tests {
     fn sender_policy_is_scoped_to_xlayer() {
         assert!(!is_xlayer(1));
         assert!(is_xlayer(XLAYER_DEVNET_CHAIN_ID));
-        assert!(is_xlayer(super::XLAYER_MAINNET_CHAIN_ID));
-        assert!(is_xlayer(super::XLAYER_TESTNET_CHAIN_ID));
+        assert!(is_xlayer(XLAYER_MAINNET_CHAIN_ID));
+        assert!(is_xlayer(XLAYER_TESTNET_CHAIN_ID));
     }
 
     #[test]
@@ -375,11 +386,11 @@ mod tests {
             U256::ONE << FEATURE_CONFIG_ENABLED,
         )
         .unwrap();
-        check_eoa_sender(&cache, B256::ZERO, db, 10, SENDER).unwrap();
+        check_eoa_sender(&cache, B256::ZERO, db, DEVNET, 10, SENDER).unwrap();
         assert_eq!(cache.lookup(B256::ZERO), Some(None));
         let other_head = B256::repeat_byte(1);
-        let err =
-            check_eoa_sender(&cache, other_head, policy_db(POLICY, true), 10, SENDER).unwrap_err();
+        let err = check_eoa_sender(&cache, other_head, policy_db(POLICY, true), DEVNET, 10, SENDER)
+            .unwrap_err();
         assert_eq!(err.code(), -32003);
         assert_eq!(cache.lookup(B256::ZERO), None);
     }
@@ -388,26 +399,54 @@ mod tests {
     fn active_cache_still_checks_each_sender() {
         let cache = PolicyCache::default();
         let mut db = policy_db(POLICY, true);
-        check_eoa_sender(&cache, B256::ZERO, &mut db, 10, Address::ZERO).unwrap();
+        check_eoa_sender(&cache, B256::ZERO, &mut db, DEVNET, 10, Address::ZERO).unwrap();
         assert_eq!(cache.lookup(B256::ZERO), Some(Some(POLICY)));
-        let err = check_eoa_sender(&cache, B256::ZERO, &mut db, 10, SENDER).unwrap_err();
+        let err = check_eoa_sender(&cache, B256::ZERO, &mut db, DEVNET, 10, SENDER).unwrap_err();
         assert_eq!(err.code(), -32003);
+    }
+
+    /// The RPC must reject exactly when the EVM would, on every chain and for each
+    /// combination of the explicit-config bit and the stored policy bit. While bit 0
+    /// is clear the EVM replaces the stored flags with the chain legacy defaults.
+    #[test]
+    fn rejection_matches_evm_config_selection() {
+        let explicit = U256::ONE << FEATURE_CONFIG_ENABLED;
+        let policy_bit = U256::ONE << FEATURE_EOA_SIGN_POLICY;
+        for chain_id in CHAINS {
+            for flags in [U256::ZERO, policy_bit, explicit, explicit | policy_bit] {
+                // The fixture disables SENDER under an enabled, non-zero POLICY.
+                let mut db = policy_db(POLICY, true);
+                let slot = RecordSlots::new_config().feature_flags;
+                db.insert_account_storage(XLAYER_CONFIG_ADDRESS, slot, flags).unwrap();
+                let evm = alloy_op_evm::load_xlayer_evm_config(&mut db, chain_id, U256::from(10));
+                let config = evm.xlayer_config.unwrap();
+                let evm_rejects = config.feature_enabled(FEATURE_EOA_SIGN_POLICY).0;
+                let cache = PolicyCache::default();
+                let result = check_eoa_sender(&cache, B256::ZERO, db, chain_id, 10, SENDER);
+                assert_eq!(result.is_err(), evm_rejects, "chain {chain_id}, flags {flags}");
+                if let Err(err) = result {
+                    assert_eq!(err.code(), -32003);
+                }
+            }
+        }
     }
 
     #[test]
     fn rejects_only_disabled_sender_from_activation_block() {
         let mut db = policy_db(POLICY, true);
-        check_eoa_sender(&PolicyCache::default(), B256::ZERO, &mut db, 9, SENDER).unwrap();
+        check_eoa_sender(&PolicyCache::default(), B256::ZERO, &mut db, DEVNET, 9, SENDER).unwrap();
         check_eoa_sender(
             &PolicyCache::default(),
             B256::ZERO,
             &mut db,
+            DEVNET,
             10,
             Address::repeat_byte(0x66),
         )
         .unwrap();
         let err =
-            check_eoa_sender(&PolicyCache::default(), B256::ZERO, &mut db, 10, SENDER).unwrap_err();
+            check_eoa_sender(&PolicyCache::default(), B256::ZERO, &mut db, DEVNET, 10, SENDER)
+                .unwrap_err();
         assert_eq!(err.code(), -32003);
         assert_eq!(err.message(), "eoa sign disabled");
     }
@@ -416,7 +455,7 @@ mod tests {
     fn skips_inactive_or_unconfigured_policy() {
         for db in [policy_db(POLICY, false), policy_db(Address::ZERO, true), InMemoryDB::default()]
         {
-            check_eoa_sender(&PolicyCache::default(), B256::ZERO, db, 10, SENDER).unwrap();
+            check_eoa_sender(&PolicyCache::default(), B256::ZERO, db, DEVNET, 10, SENDER).unwrap();
         }
     }
 
@@ -429,8 +468,8 @@ mod tests {
             U256::MAX,
         )
         .unwrap();
-        let err =
-            check_eoa_sender(&PolicyCache::default(), B256::ZERO, db, 10, SENDER).unwrap_err();
+        let err = check_eoa_sender(&PolicyCache::default(), B256::ZERO, db, DEVNET, 10, SENDER)
+            .unwrap_err();
         assert_eq!(err.code(), -32603);
     }
 
